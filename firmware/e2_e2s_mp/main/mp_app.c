@@ -187,7 +187,7 @@ static uint8_t s_pm_upload_held;
 static char s_buf_date[48];
 static char s_buf_mid[24];
 static char s_buf_space[64];
-static char s_buf_set[8][32];
+static char s_buf_set[9][32];
 static char s_buf_about[4][72];
 static char s_buf_info[96];
 static char s_buf_info_act[MP_INFO_ACT_ROWS][32];
@@ -515,11 +515,21 @@ static mp_book_ref_t book_ref(void)
     return b;
 }
 
+/* 按当前阅读方向设置返回分页配置。 */
+static mp_page_cfg_t read_page_cfg(void)
+{
+    if (mp_settings.read_dir == MP_READ_DIR_PORTRAIT) {
+        return MP_PAGE_CFG_PORTRAIT;
+    }
+    return MP_PAGE_CFG_LANDSCAPE;
+}
+
 /* 量当前书从 pos 开始的一页。返回 0 = 有行；-1 = 读失败（调用方显示错误页）。 */
 static int measure_page(uint32_t pos)
 {
     mp_book_ref_t b = book_ref();
-    (void)mp_page_measure(&b, pos, &mp_app_state.page);
+    mp_page_cfg_t cfg = read_page_cfg();
+    (void)mp_page_measure_cfg(&b, pos, &cfg, &mp_app_state.page);
     return mp_app_state.page.lines ? 0 : -1;
 }
 
@@ -713,9 +723,13 @@ static void view_read(mp_ui_state_t *v)
     v->mid = NULL;               /* 顶栏不显示进度（评审） */
 
     v->line_enc = s_book_enc;
+    v->read_portrait =
+        (mp_settings.read_dir == MP_READ_DIR_PORTRAIT) ? 1u : 0u;
+    uint8_t max_lines =
+        v->read_portrait ? MP_PORT_READ_LINES : MP_READ_LINES;
     v->line_count = mp_app_state.page.lines;
-    if (v->line_count > MP_READ_LINES) {
-        v->line_count = MP_READ_LINES;
+    if (v->line_count > max_lines) {
+        v->line_count = max_lines;
     }
     for (uint8_t i = 0; i < v->line_count; i++) {
         memcpy(v->line[i], mp_app_state.page.raw[i], MP_LINE_BYTES);
@@ -744,33 +758,37 @@ static void build_space_line(void)
              (unsigned)(total_t / 10u), (unsigned)(total_t % 10u));
 }
 
-/* 设置页项定义与动态顺序表：有背光 7 行，无背光 6 行。 */
+/* 设置页项定义与动态顺序表：有背光 8 行，无背光 7 行。 */
 typedef enum {
     SET_ITEM_BLE = 0,
     SET_ITEM_SLEEP,
     SET_ITEM_LOCK_DISP,
+    SET_ITEM_READ_DIR,
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
+    SET_ITEM_COUNT,
 } set_item_t;
 
-/* 有背光（E2S）：7 行。 */
+/* 有背光（E2S）：8 行。 */
 static const uint8_t k_set_items_bl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
     SET_ITEM_LOCK_DISP,
+    SET_ITEM_READ_DIR,
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
 };
 
-/* 无背光（E2）：6 行，隐藏背光项。 */
+/* 无背光（E2）：7 行，隐藏背光项。 */
 static const uint8_t k_set_items_nobl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
     SET_ITEM_LOCK_DISP,
+    SET_ITEM_READ_DIR,
     SET_ITEM_TIME,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
@@ -838,6 +856,13 @@ static void settings_fill(mp_ui_state_t *v, const uint8_t *items, uint8_t count)
             r->value = (mp_settings.lock_display == MP_LOCK_DISP_IMAGE)
                            ? "锁屏图"
                            : "阅读数据";
+            break;
+        case SET_ITEM_READ_DIR:
+            r->label = "阅读方向";
+            r->kind = MP_ROW_VALUE;
+            r->value = (mp_settings.read_dir == MP_READ_DIR_PORTRAIT)
+                           ? "竖屏"
+                           : "横屏";
             break;
         case SET_ITEM_BACKLIGHT:
             r->label = "背光";
@@ -1307,7 +1332,7 @@ static uint32_t count_page_chars(const mp_page_t *p, uint8_t enc)
     if (!p) {
         return 0;
     }
-    for (uint8_t r = 0; r < p->lines && r < MP_READ_LINES; r++) {
+    for (uint8_t r = 0; r < p->lines && r < MP_PAGE_MAX_LINES; r++) {
         const uint8_t *s = p->raw[r];
         uint8_t lead = 0;
         for (size_t i = 0; s[i] != '\0' && i < MP_LINE_BYTES; i++) {
@@ -1606,8 +1631,8 @@ static void open_select(void)
 /* 装载一本书（不切屏）。失败不改动当前状态，调用方决定显示什么。 */
 static int book_open_slot(uint16_t slot)
 {
+    static mp_page_t s_tmp_page;
     mp_book_t b;
-    mp_page_t tmp;
     uint32_t len;
     uint32_t pos = 0;
     uint8_t enc;
@@ -1639,15 +1664,16 @@ static int book_open_slot(uint16_t slot)
     ref.ctx = &ctx;
     ref.len = len;
     ref.enc = enc;
-    (void)mp_page_measure(&ref, pos, &tmp);
-    if (tmp.lines == 0) {
+    mp_page_cfg_t cfg = read_page_cfg();
+    (void)mp_page_measure_cfg(&ref, pos, &cfg, &s_tmp_page);
+    if (s_tmp_page.lines == 0) {
         return -1;
     }
 
     mp_app_state.book_idx = slot;
     mp_app_state.book_len = len;
     mp_app_state.char_pos = pos;
-    mp_app_state.page = tmp;
+    mp_app_state.page = s_tmp_page;
     mp_app_state.book_open = 1;
     mp_app_state.pos_dirty = 0;
     s_book_ctx.idx = slot;
@@ -1711,7 +1737,8 @@ static void read_prev(void)
     uint32_t prev = 0;
     if (!mp_page_hist_pop(&prev)) {
         mp_book_ref_t b = book_ref();
-        prev = mp_page_prev_start(&b, mp_app_state.char_pos);
+        mp_page_cfg_t cfg = read_page_cfg();
+        prev = mp_page_prev_start_cfg(&b, mp_app_state.char_pos, &cfg);
     }
     if (prev >= mp_app_state.char_pos) {
         return;                       /* 无上一页（防御，§4.5） */
@@ -1759,7 +1786,8 @@ static void jump_apply(void)
     mp_book_ref_t b = book_ref();
 
     if (pct >= 100u || target >= mp_app_state.book_len) {
-        target = mp_page_prev_start(&b, mp_app_state.book_len);
+        mp_page_cfg_t cfg = read_page_cfg();
+        target = mp_page_prev_start_cfg(&b, mp_app_state.book_len, &cfg);
     }
     if (target >= mp_app_state.book_len) {
         target = 0;
@@ -2493,6 +2521,17 @@ static void settings_activate(void)
             /* 尚未上传有效锁屏图：保持阅读数据模式并提示先通过网页上传。 */
             go_screen(MP_SCREEN_NO_LOCK_IMG, 0);
         }
+        break;
+    case SET_ITEM_READ_DIR:
+        mp_settings.read_dir = (mp_settings.read_dir == MP_READ_DIR_PORTRAIT)
+                                   ? MP_READ_DIR_LANDSCAPE
+                                   : MP_READ_DIR_PORTRAIT;
+        if (mp_app_state.book_open) {
+            mp_page_hist_reset();
+            (void)measure_page(mp_app_state.char_pos);
+        }
+        (void)mp_settings_save();
+        page_commit();
         break;
     case SET_ITEM_BACKLIGHT:
         if (mp_app_state.has_backlight) {
@@ -4732,13 +4771,14 @@ void mp_app_boot(void)
     }
 
     if (!ok) {
-        /* §6.7：存储坏也必须有一份有效设置（蓝牙开、锁屏 3 分钟、展示阅读数据、关背光、场景全刷、GC 10）。 */
+        /* §6.7：存储坏也必须有一份有效设置（蓝牙开、锁屏 3 分钟、展示阅读数据、横屏阅读、关背光、场景全刷、GC 10）。 */
         mp_settings.ble_enabled = 1;
         mp_settings.sleep_timeout_idx = MP_SLEEP_IDX_DEFAULT;
         mp_settings.epd_partial_enabled = 0;
         mp_settings.gc_interval_idx = 0;
         mp_settings.lock_display = MP_LOCK_DISP_STATS;
         mp_settings.backlight_level = MP_BACKLIGHT_DEFAULT;
+        mp_settings.read_dir = MP_READ_DIR_LANDSCAPE;
         mp_stats_defaults();
         ESP_LOGW(TAG, "storage not ready (%s)", storage_last_error());
     }
@@ -4751,6 +4791,10 @@ void mp_app_boot(void)
     mp_settings.ble_enabled = mp_settings.ble_enabled ? 1 : 0;
     mp_settings.epd_partial_enabled = mp_settings.epd_partial_enabled ? 1 : 0;
     mp_settings.backlight_level %= MP_BACKLIGHT_LEVEL_COUNT;
+    mp_settings.read_dir =
+        (mp_settings.read_dir == MP_READ_DIR_PORTRAIT)
+            ? MP_READ_DIR_PORTRAIT
+            : MP_READ_DIR_LANDSCAPE;
     mp_settings.lock_display =
         (mp_settings.lock_display == MP_LOCK_DISP_IMAGE && ok &&
          mp_store_lock_valid())

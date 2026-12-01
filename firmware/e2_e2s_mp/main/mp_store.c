@@ -1181,6 +1181,7 @@ void mp_settings_defaults(void)
     mp_settings.gc_interval_idx = 0;        /* GC every 10 partials */
     mp_settings.lock_display = MP_LOCK_DISP_STATS;
     mp_settings.backlight_level = MP_BACKLIGHT_DEFAULT;
+    mp_settings.read_dir = MP_READ_DIR_LANDSCAPE;
 }
 
 int mp_settings_load(void)
@@ -1205,6 +1206,8 @@ int mp_settings_load(void)
         mp_settings.lock_display =
             (buf[8] == MP_LOCK_DISP_IMAGE) ? MP_LOCK_DISP_IMAGE : MP_LOCK_DISP_STATS;
         mp_settings.backlight_level = buf[9] % MP_BACKLIGHT_LEVEL_COUNT;
+        mp_settings.read_dir =
+            (buf[10] == MP_READ_DIR_PORTRAIT) ? MP_READ_DIR_PORTRAIT : MP_READ_DIR_LANDSCAPE;
     }
     give();
     if (ok) {
@@ -1231,6 +1234,9 @@ int mp_settings_save(void)
     buf[7] = mp_settings.gc_interval_idx;
     buf[8] = mp_settings.lock_display;
     buf[9] = mp_settings.backlight_level % MP_BACKLIGHT_LEVEL_COUNT;
+    buf[10] = (mp_settings.read_dir == MP_READ_DIR_PORTRAIT)
+                  ? MP_READ_DIR_PORTRAIT
+                  : MP_READ_DIR_LANDSCAPE;
     buf[15] = settings_crc(buf, 15);
 
     (void)unlink(MP_SETTINGS);

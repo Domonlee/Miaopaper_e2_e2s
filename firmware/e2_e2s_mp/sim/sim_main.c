@@ -40,6 +40,7 @@ enum {
     FX_READ = 1u << 0,
     FX_LOCK_IMG = 1u << 1,
     FX_LOCK_STATS = 1u << 2,
+    FX_READ_PORT = 1u << 3,
 };
 
 typedef struct {
@@ -182,11 +183,12 @@ static void fx_about_e2(mp_ui_state_t *st)
 static mp_page_t s_page;
 static int s_page_bad;
 
-static void read_common(mp_ui_state_t *st, uint8_t book_idx, uint8_t enc,
-                        int last_page)
+static void read_common_cfg(mp_ui_state_t *st, uint8_t book_idx, uint8_t enc,
+                            int last_page, uint8_t portrait)
 {
     size_t n = 0;
     const sim_book_t *books = sim_store_books(&n);
+    s_page_bad = 0;
     base_state(st, MP_SCREEN_READ);
     if (book_idx < n) {
         left_text(st, books[book_idx].title, books[book_idx].enc);
@@ -199,25 +201,28 @@ static void read_common(mp_ui_state_t *st, uint8_t book_idx, uint8_t enc,
         .len = blob->len,
         .enc = enc,
     };
+    mp_page_cfg_t cfg = portrait ? MP_PAGE_CFG_PORTRAIT : MP_PAGE_CFG_LANDSCAPE;
 
     uint32_t pos = 0;
     if (last_page) {
         for (;;) {
-            uint32_t next = mp_page_measure(&book, pos, &s_page);
+            uint32_t next = mp_page_measure_cfg(&book, pos, &cfg, &s_page);
             if (next >= book.len || next <= pos) {
                 break;                  /* s_page = last page, pos = its start */
             }
             pos = next;
         }
     } else {
-        (void)mp_page_measure(&book, 0, &s_page);
+        (void)mp_page_measure_cfg(&book, 0, &cfg, &s_page);
     }
 
-    if (s_page.lines == 0 || s_page.lines > MP_READ_LINES) {
+    if (s_page.lines == 0 || s_page.lines > cfg.lines) {
         s_page_bad = 1;
     }
-    for (uint8_t i = 0; i < s_page.lines && i < MP_READ_LINES; i++) {
-        if (s_page.line_w[i] > MP_MAX_LINE_W ||
+    for (uint8_t i = 0; i < s_page.lines && i < cfg.lines; i++) {
+        /* ASCII 单词回退在空格处恰好超宽 1..MP_ASCII_MIN_W 时，行尾保留的空格计入 line_w。 */
+        uint16_t slack = (enc == MP_ENC_ASCII) ? MP_ASCII_MIN_W : 0u;
+        if (s_page.line_w[i] > cfg.max_w + slack ||
             strlen((const char *)s_page.raw[i]) >= MP_LINE_BYTES) {
             s_page_bad = 1;
         }
@@ -226,8 +231,15 @@ static void read_common(mp_ui_state_t *st, uint8_t book_idx, uint8_t enc,
     }
     st->line_enc = enc;
     st->line_count = s_page.lines;
+    st->read_portrait = portrait ? 1u : 0u;
     st->percent = s_page.at_end ? 100
                                 : mp_page_percent(pos, book.len);
+}
+
+static void read_common(mp_ui_state_t *st, uint8_t book_idx, uint8_t enc,
+                        int last_page)
+{
+    read_common_cfg(st, book_idx, enc, last_page, 0);
 }
 
 /* 电量取三个不同档位，便于人工核对电池内的百分比（与阅读进度无关）。 */
@@ -247,6 +259,19 @@ static void fx_read_end(mp_ui_state_t *st)
 {
     read_common(st, 2, MP_ENC_GB2312, 1);
     st->battery = 100;
+}
+static void fx_read_cn_port(mp_ui_state_t *st)
+{
+    read_common_cfg(st, 2, MP_ENC_GB2312, 0, 1);
+    st->percent = 42;
+    st->battery = 42;
+    st->charging = 1;
+}
+static void fx_read_en_port(mp_ui_state_t *st)
+{
+    read_common_cfg(st, 1, MP_ENC_ASCII, 0, 1);
+    st->percent = 7;
+    st->battery = 7;
 }
 
 static void fx_lock_img(mp_ui_state_t *st)
@@ -418,6 +443,8 @@ static const fixture_t k_fixtures[] = {
     { "read_cn",         MP_SCREEN_READ,     FX_READ,    fx_read_cn },
     { "read_en",         MP_SCREEN_READ,     FX_READ,    fx_read_en },
     { "read_end",        MP_SCREEN_READ,     FX_READ,    fx_read_end },
+    { "read_cn_port",    MP_SCREEN_READ,     FX_READ_PORT, fx_read_cn_port },
+    { "read_en_port",    MP_SCREEN_READ,     FX_READ_PORT, fx_read_en_port },
     { "settings",        MP_SCREEN_SETTINGS, 0,          fx_settings_sel0 },
     { "settings_off",    MP_SCREEN_SETTINGS, 0,          fx_settings_off },
     { "settings_scroll", MP_SCREEN_SETTINGS, 0,           fx_settings_sel7 },
@@ -516,6 +543,43 @@ static int read_layout_ok(const uint8_t *fb)
     for (int y = 120; y < MP_FB_H; y++) {
         for (int x = 0; x < MP_FB_W; x++) {
             if (px_is_black(fb, x, y)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* 竖屏 READ：vy=18 即 lx=18 全列黑（122 px 状态栏分隔线）；lx=19 留白；
+ * 正文止于 lx=237，lx=238..245 空白；2 px 进度条占 lx=246..247（vy=5..116
+ * 映射到 ly=116..5）；lx=248..249 空白。 */
+static int read_portrait_layout_ok(const uint8_t *fb)
+{
+    for (int ly = 0; ly < MP_FB_H; ly++) {
+        if (!px_is_black(fb, MP_RULE_Y, ly)) {
+            return 0;
+        }
+        if (px_is_black(fb, MP_RULE_Y + 1, ly)) {
+            return 0;
+        }
+    }
+    for (int lx = 238; lx <= 245; lx++) {
+        for (int ly = 0; ly < MP_FB_H; ly++) {
+            if (px_is_black(fb, lx, ly)) {
+                return 0;
+            }
+        }
+    }
+    int ly_start = (MP_FB_H - 1) - MP_PORT_PROGRESS_X;
+    int ly_end = (MP_FB_H - 1) - (MP_PORT_PROGRESS_X + MP_PORT_PROGRESS_W - 1);
+    if (!px_is_black(fb, MP_PORT_PROGRESS_Y + 1, ly_start) ||
+        !px_is_black(fb, MP_PORT_PROGRESS_Y + 1, ly_end) ||
+        !px_is_black(fb, MP_PORT_PROGRESS_Y, ly_start)) {
+        return 0;
+    }
+    for (int lx = 248; lx < MP_FB_W; lx++) {
+        for (int ly = 0; ly < MP_FB_H; ly++) {
+            if (px_is_black(fb, lx, ly)) {
                 return 0;
             }
         }
@@ -665,7 +729,7 @@ static int check_frame(const fixture_t *fx, const uint8_t *fb)
                    fx->name);
             ok = 0;
         }
-    } else {
+    } else if (!(fx->flags & FX_READ_PORT)) {
         if (!status_rule_ok(fb, fx)) {
             printf("FAIL %-15s status rule y=18 wrong (CLOCK=none, others=full)\n",
                    fx->name);
@@ -686,9 +750,15 @@ static int check_frame(const fixture_t *fx, const uint8_t *fb)
                "track at (2,118)-(247,119), blank 120..121\n", fx->name);
         ok = 0;
     }
-    if ((fx->flags & FX_READ) && s_page_bad) {
-        printf("FAIL %-15s mp_page_measure: lines=0/%u or line_w>%d\n",
-               fx->name, (unsigned)s_page.lines, MP_MAX_LINE_W);
+    if ((fx->flags & FX_READ_PORT) && !read_portrait_layout_ok(fb)) {
+        printf("FAIL %-15s READ portrait layout: need rule lx=18, blank "
+               "19 & 238..245 & 248..249, progress bar at lx=246..247\n",
+               fx->name);
+        ok = 0;
+    }
+    if ((fx->flags & (FX_READ | FX_READ_PORT)) && s_page_bad) {
+        printf("FAIL %-15s mp_page_measure: lines=0/%u or line_w overflow\n",
+               fx->name, (unsigned)s_page.lines);
         ok = 0;
     }
     if (!selected_bar_ok(fb, fx)) {

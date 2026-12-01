@@ -31,6 +31,28 @@
  * 钉住，防止有人只改一边。 */
 _Static_assert(MP_READ_LINES == 5, "阅读页必须是 5 行");
 _Static_assert(MP_LINE_H == 18, "阅读行距必须是 18 px");
+_Static_assert(MP_PORT_READ_LINES == 12, "竖屏阅读页必须是 12 行");
+_Static_assert(MP_PAGE_MAX_LINES >= MP_READ_LINES &&
+                   MP_PAGE_MAX_LINES >= MP_PORT_READ_LINES,
+               "最大行数容量不足");
+
+/* 规范化分页配置，NULL 时回退横屏默认配置 */
+static mp_page_cfg_t normalize_cfg(const mp_page_cfg_t *cfg)
+{
+    mp_page_cfg_t c = MP_PAGE_CFG_LANDSCAPE;
+    if (!cfg) {
+        return c;
+    }
+    if (cfg->lines >= 1u && cfg->lines <= MP_PAGE_MAX_LINES) {
+        c.lines = cfg->lines;
+    } else if (cfg->lines > MP_PAGE_MAX_LINES) {
+        c.lines = MP_PAGE_MAX_LINES;
+    }
+    if (cfg->max_w > 0u) {
+        c.max_w = cfg->max_w;
+    }
+    return c;
+}
 
 /* ------------------------------------------------------------------ *
  * ASCII 前进宽度
@@ -194,13 +216,15 @@ typedef struct {
     uint32_t win_end;
     uint32_t book_len;
     uint8_t enc;
+    uint8_t max_lines;
+    uint16_t max_w;
 } mp_layout_t;
 
 static uint32_t layout_page_end(const mp_layout_t *l, uint32_t pos)
 {
     int line = 0;
 
-    while (line < MP_READ_LINES && pos < l->book_len) {
+    while (line < (int)l->max_lines && pos < l->book_len) {
         if (pos >= l->win_end) {
             break;                /* 窗口外：不会发生（调用方保证 pos < win_end） */
         }
@@ -214,8 +238,8 @@ static uint32_t layout_page_end(const mp_layout_t *l, uint32_t pos)
 
         const uint8_t *chunk = l->win + (pos - l->win_base);
         int brk = (l->enc == MP_ENC_GB2312)
-                      ? mp_lb_gb2312(chunk, (int)to_read, MP_MAX_LINE_W)
-                      : mp_lb_ascii(chunk, (int)to_read, MP_MAX_LINE_W);
+                      ? mp_lb_gb2312(chunk, (int)to_read, (int)l->max_w)
+                      : mp_lb_ascii(chunk, (int)to_read, (int)l->max_w);
         if (brk < 1) {
             brk = 1;
         }
@@ -232,7 +256,8 @@ static uint32_t layout_page_end(const mp_layout_t *l, uint32_t pos)
     return pos;
 }
 
-uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
+uint32_t mp_page_measure_cfg(const mp_book_ref_t *b, uint32_t pos,
+                             const mp_page_cfg_t *cfg, mp_page_t *out)
 {
     if (!out) {
         return pos;
@@ -247,6 +272,7 @@ uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
         return pos;
     }
 
+    mp_page_cfg_t c = normalize_cfg(cfg);
     uint32_t len = b->len;
     uint32_t start = mp_page_clamp(pos, len);
     out->start = start;
@@ -264,7 +290,7 @@ uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
     int line = 0;
     uint8_t buf[MP_READ_BUF];
 
-    while (line < MP_READ_LINES && p < len) {
+    while (line < (int)c.lines && p < len) {
         uint32_t to_read = len - p;
         if (to_read > MP_READ_BUF) {
             to_read = MP_READ_BUF;
@@ -280,8 +306,8 @@ uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
         }
 
         int brk = (b->enc == MP_ENC_GB2312)
-                      ? mp_lb_gb2312(buf, (int)to_read, MP_MAX_LINE_W)
-                      : mp_lb_ascii(buf, (int)to_read, MP_MAX_LINE_W);
+                      ? mp_lb_gb2312(buf, (int)to_read, (int)c.max_w)
+                      : mp_lb_ascii(buf, (int)to_read, (int)c.max_w);
         if (brk < 1) {
             brk = 1;              /* 防御：头部契约 1..len */
         }
@@ -312,20 +338,28 @@ uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
     return p;
 }
 
+uint32_t mp_page_measure(const mp_book_ref_t *b, uint32_t pos, mp_page_t *out)
+{
+    mp_page_cfg_t land = MP_PAGE_CFG_LANDSCAPE;
+    return mp_page_measure_cfg(b, pos, &land, out);
+}
+
 /* eb_find_prev_page_start（ebook_layout.h:128-175）的移植。
  *
- * 窗口 [lo, S+min(80,len-S))：一页最多 5 行、一行最多 80 B，所以上一页起点
- * 不会早于 S-400；窗口再向后多带 80 B，因为"页尾恰好 == S"的判定需要读到
+ * 窗口 [lo, S+min(80,len-S))：按当前页最大行数 × 80 B 计算后退窗口，
+ * 窗口再向后多带 80 B，因为"页尾恰好 == S"的判定需要读到
  * 起点在 S 之前、跨越 S 的那一行（溢出检查会看 S 处的字符）。
  *
  * 读失败时返回 S（不移动）：M 的 fill() 没有错误路径，这里"无上一页"是
  * 唯一安全的结果（mp_app 按 back >= S 直接忽略）。 */
-uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
+uint32_t mp_page_prev_start_cfg(const mp_book_ref_t *b, uint32_t pos,
+                                const mp_page_cfg_t *cfg)
 {
     if (!b) {
         return pos;
     }
 
+    mp_page_cfg_t c = normalize_cfg(cfg);
     uint32_t len = b->len;
     uint32_t S = mp_page_clamp(pos, len);
     if (S == 0) {
@@ -335,18 +369,19 @@ uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
         return S;
     }
 
-    uint32_t lo = (S > MP_PAGE_BACK_MAX) ? S - MP_PAGE_BACK_MAX : 0;
+    uint32_t back_max = (uint32_t)c.lines * MP_READ_BUF;
+    uint32_t lo = (S > back_max) ? S - back_max : 0;
     uint32_t ahead = len - S;
     if (ahead > MP_READ_BUF) {
         ahead = MP_READ_BUF;
     }
     uint32_t win_end = S + ahead;
     uint32_t win_len = win_end - lo;
-    if (win_len > MP_PAGE_WIN_BYTES) {
+    if (win_len > MP_PAGE_MAX_WIN_BYTES) {
         return lo;                /* 防御：窗口装不下（不会发生） */
     }
 
-    uint8_t win[MP_PAGE_WIN_BYTES];
+    uint8_t win[MP_PAGE_MAX_WIN_BYTES];
     if (b->read(b->ctx, lo, win, (size_t)win_len) != 0) {
         return S;
     }
@@ -357,6 +392,8 @@ uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
     l.win_end = win_end;
     l.book_len = len;
     l.enc = b->enc;
+    l.max_lines = c.lines;
+    l.max_w = c.max_w;
 
     if (lo == 0) {
         /* 窗口已到书头：从 0 正向走规范页链，返回最后一个起点 < S 的页。
@@ -379,9 +416,9 @@ uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
      * 起点落在真实上一页内部的候选永远不可能在它之前结束，那是"掉头"页，
      * 会漏掉可见文字；更小的候选只会多吞 '\r' 或重排前缀，是真实上一页的
      * 超集。所以取最小的精确匹配。 */
-    for (uint32_t c = lo; c < S; c++) {
-        if (layout_page_end(&l, c) == S) {
-            return c;
+    for (uint32_t c_pos = lo; c_pos < S; c_pos++) {
+        if (layout_page_end(&l, c_pos) == S) {
+            return c_pos;
         }
     }
 
@@ -398,6 +435,12 @@ uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
         p = nxt;
     }
     return p;
+}
+
+uint32_t mp_page_prev_start(const mp_book_ref_t *b, uint32_t pos)
+{
+    mp_page_cfg_t land = MP_PAGE_CFG_LANDSCAPE;
+    return mp_page_prev_start_cfg(b, pos, &land);
 }
 
 /* ------------------------------------------------------------------ *

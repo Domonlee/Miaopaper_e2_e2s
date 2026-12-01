@@ -51,5 +51,11 @@ void mp_hz_char(uint8_t *fb, uint8_t hi, uint8_t lo, int x, int y);
 void mp_hz_char_color(uint8_t *fb, uint8_t hi, uint8_t lo, int x, int y,
                       int black);
 
+/* 竖屏旋转绘制（将 122x250 竖屏画布逆时针旋转 90 度写入 250x122 逻辑帧，便于设备顺时针旋转 90 度阅读）。 */
+void mp_gfx_text_rot90ccw(uint8_t *fb, const GFXfont *font, int vx,
+                          int vbaseline, const char *s, int black);
+void mp_text_draw_rot90ccw(uint8_t *fb, const char *s, uint8_t enc, int vx,
+                           int vbaseline, int max_w);
+
 /* Miaopaper canvas (250x128, visible from y=6) -> E2S logical frame (250x122). */
 #define MP_Y(y) ((y) - 6)

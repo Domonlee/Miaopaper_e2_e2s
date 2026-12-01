@@ -82,6 +82,19 @@
 #define MP_PROGRESS_H 2
 #define MP_PROGRESS_W 246
 
+/* 竖屏阅读画布（122x250，设备顺时针旋转 90 度观看；帧缓冲逆时针旋转 90 度写入）。 */
+#define MP_PORT_W MP_FB_H             /* 122 */
+#define MP_PORT_H MP_FB_W             /* 250 */
+#define MP_PORT_STATUS_X 5            /* 与竖屏正文左右 5 px 对称边距对齐 */
+#define MP_PORT_BT_X 69               /* 12x13 蓝牙符文（有效墨迹 71..77） */
+#define MP_PORT_BATT_X 89             /* 26x13 电池 + 2x5 帽（89..116，右留 5 px） */
+#define MP_PORT_READ_X 5              /* 5 + 112 + 5 = 122 */
+#define MP_PORT_READ_W MP_PORT_MAX_LINE_W /* 112 */
+#define MP_PORT_READ_TOP 24           /* 第 0 行顶（基线 36），12 行底止于 237 */
+#define MP_PORT_PROGRESS_X 5          /* 2 px 竖屏进度条：vy=246..247，底部留白 248..249 */
+#define MP_PORT_PROGRESS_Y 246
+#define MP_PORT_PROGRESS_W 112
+
 #define MP_HINT_TOP 104               /* 底栏 18 px 的顶；内容见 mp_hints.h */
 
 /* CLOCK：Inter 66 px，墨迹约 50 px 高，在 18..103 里居中。 */
@@ -231,7 +244,8 @@ typedef struct {
     /* --- read --- */
     uint8_t line_count;
     uint8_t line_enc;           /* MP_ENC_* */
-    char line[MP_READ_LINES][MP_LINE_BYTES];
+    uint8_t read_portrait;      /* 0=横屏 1=竖屏（顺时针旋转 90 度阅读） */
+    char line[MP_PAGE_MAX_LINES][MP_LINE_BYTES];
     uint8_t percent;            /* 0..100；只驱动 2 px 进度条 */
 
     /* --- about --- */
@@ -298,6 +312,7 @@ void mp_ui_list(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_settings(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_about(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_read(uint8_t *fb, const mp_ui_state_t *st);
+void mp_ui_read_portrait(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_progress(uint8_t *fb, uint8_t pct);
 void mp_ui_msg(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_lock(uint8_t *fb, const mp_ui_state_t *st);

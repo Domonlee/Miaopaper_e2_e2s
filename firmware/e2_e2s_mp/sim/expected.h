@@ -1,5 +1,5 @@
 #pragma once
-/* expected.h — 30 帧的 32 位像素哈希（sim --check 的唯一真源）。
+/* expected.h — 32 帧的 32 位像素哈希（sim --check 的唯一真源）。
  *
  * 哈希 = rc_crc32_ieee(framebuffer, MP_FB_BYTES)，在 mp_ui_render() 之后、
  * 任何 PGM 转换之前计算，包含每行 x=250..255 的填充位。任何绘制变化都必须
@@ -23,10 +23,12 @@ static const sim_expected_t k_expected_frames[] = {
     { "read_cn",         0x8810CB34u },
     { "read_en",         0x96A0C84Au },
     { "read_end",        0x20107F3Cu },
-    { "settings",        0x21157BFFu },
-    { "settings_off",    0xE5C072BDu },
-    { "settings_scroll", 0x164CF9EEu },
-    { "settings_e2",     0xEC9484A0u },
+    { "read_cn_port",    0xA6E75DD1u },
+    { "read_en_port",    0xE1FF20F1u },
+    { "settings",        0xE351FF79u },
+    { "settings_off",    0x2784F63Bu },
+    { "settings_scroll", 0x90E28190u },
+    { "settings_e2",     0x1FF7A3FEu },
     { "backlight",       0x5C4811E0u },
     { "backlight_popup", 0xC8B7D696u },
     { "charge_popup",    0xE44571F5u },

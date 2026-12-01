@@ -35,9 +35,14 @@
 #define MP_ASCII_MIN_W 6         /* Dialog_plain_16 的空格宽；越界字节按此计 */
 #define MP_LINE_H 18             /* 阅读区行距（本工程固定 18，见 PORT_SPEC §4.4） */
 
-/* 一页最多消耗 5 × 80 B，所以上一页的起点一定在 [S-400, S+80) 内。 */
+/* 一页最多消耗 5 × 80 B（竖屏 12 × 80 B），所以上一页起点一定在对应后退窗口内。 */
 #define MP_PAGE_BACK_MAX (MP_READ_LINES * MP_READ_BUF)          /* 400 */
 #define MP_PAGE_WIN_BYTES (MP_PAGE_BACK_MAX + MP_READ_BUF)      /* 480 */
+#define MP_PORT_READ_LINES 12                                   /* 竖屏每页行数 */
+#define MP_PORT_MAX_LINE_W 112                                  /* 竖屏行宽上限（122 - 2*5，中文每行 7 字） */
+#define MP_PAGE_MAX_LINES MP_PORT_READ_LINES
+#define MP_PAGE_MAX_BACK_BYTES (MP_PAGE_MAX_LINES * MP_READ_BUF)     /* 960 */
+#define MP_PAGE_MAX_WIN_BYTES (MP_PAGE_MAX_BACK_BYTES + MP_READ_BUF) /* 1040 */
 #define MP_PAGE_HIST_DEPTH 16    /* ebook.c:471 的 eb_page_hist 深度 */
 #define MP_LINE_BYTES (MP_READ_BUF + 1)  /* 行原始字节 + NUL */
 #define MP_TITLE_MAX 19          /* 与 mp_store.h 一致：目录 title 最多 19 B */
@@ -82,15 +87,31 @@ typedef struct {
 } mp_book_ref_t;
 
 typedef struct {
+    uint8_t lines;      /* 每页最大行数（1..MP_PAGE_MAX_LINES） */
+    uint16_t max_w;     /* 单行像素宽上限 */
+} mp_page_cfg_t;
+
+#define MP_PAGE_CFG_LANDSCAPE ((mp_page_cfg_t){ MP_READ_LINES, MP_MAX_LINE_W })
+#define MP_PAGE_CFG_PORTRAIT  ((mp_page_cfg_t){ MP_PORT_READ_LINES, MP_PORT_MAX_LINE_W })
+
+typedef struct {
     uint32_t start;   /* 本页首字节偏移 */
     uint32_t next;    /* 下一页首字节；>= len 表示本页是最后一页 */
-    uint8_t lines;    /* 0..MP_READ_LINES（0 = 读失败或空书，调用方显示错误页） */
+    uint8_t lines;    /* 0..MP_PAGE_MAX_LINES（0 = 读失败或空书，调用方显示错误页） */
     uint8_t at_end;   /* next >= len */
-    uint32_t line_off[MP_READ_LINES];  /* 每行在书内的起始偏移 */
-    uint16_t line_len[MP_READ_LINES];  /* 每行消耗的字节数（含行尾 '\n'） */
-    uint16_t line_w[MP_READ_LINES];    /* 每行像素宽（<= 246） */
-    uint8_t raw[MP_READ_LINES][MP_LINE_BYTES];  /* NUL 结尾，可直接绘制 */
+    uint32_t line_off[MP_PAGE_MAX_LINES];  /* 每行在书内的起始偏移 */
+    uint16_t line_len[MP_PAGE_MAX_LINES];  /* 每行消耗的字节数（含行尾 '\n'） */
+    uint16_t line_w[MP_PAGE_MAX_LINES];    /* 每行像素宽（<= max_w） */
+    uint8_t raw[MP_PAGE_MAX_LINES][MP_LINE_BYTES];  /* NUL 结尾，可直接绘制 */
 } mp_page_t;
+
+/* 按指定版式配置测量从 pos 开始的一页（cfg == NULL 时按横屏默认）。 */
+uint32_t mp_page_measure_cfg(const mp_book_ref_t *b, uint32_t pos,
+                             const mp_page_cfg_t *cfg, mp_page_t *out);
+
+/* 按指定版式配置反推上一页起点（cfg == NULL 时按横屏默认）。 */
+uint32_t mp_page_prev_start_cfg(const mp_book_ref_t *b, uint32_t pos,
+                                const mp_page_cfg_t *cfg);
 
 /* 测量从 pos 开始的一页。返回下一页起点（== out->next）；读失败时返回 pos
  * 并把 out->lines 置 0（调用方据此显示错误页，不要死循环）。

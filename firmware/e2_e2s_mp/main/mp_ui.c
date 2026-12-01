@@ -385,16 +385,23 @@ static void draw_str(uint8_t *fb, int x, int top, const mp_str_t *s, int max_w)
 /* ------------------------------------------------------------------ *
  * 状态栏
  * ------------------------------------------------------------------ */
+/* 12x13 标准蓝牙符文（左斜入 + 中轴竖线 + 右侧上下闭合三角）。 */
+static const uint16_t k_bt_icon_rows[13] = {
+    0x040, 0x060, 0x050, 0x248, 0x150, 0x0E0, 0x040,
+    0x0E0, 0x150, 0x248, 0x050, 0x060, 0x040,
+};
+
+/* 6x11 顶部状态栏小闪电（参考官方状态栏充电图标 0x3C178840 并适配 13 px 电池）。 */
+static const uint8_t k_bolt_icon_rows[11] = {
+    0x02, 0x06, 0x0E, 0x1C, 0x3C, 0x3F,
+    0x0F, 0x0E, 0x1C, 0x18, 0x10,
+};
+
 static void bt_icon(uint8_t *fb, int x, int y)
 {
-    /* 12x13 标准蓝牙符文（左斜入 + 中轴竖线 + 右侧上下闭合三角）。 */
-    static const uint16_t rows[13] = {
-        0x040, 0x060, 0x050, 0x248, 0x150, 0x0E0, 0x040,
-        0x0E0, 0x150, 0x248, 0x050, 0x060, 0x040,
-    };
     for (int j = 0; j < 13; j++) {
         for (int i = 0; i < 12; i++) {
-            if (rows[j] & (uint16_t)(0x800u >> i)) {
+            if (k_bt_icon_rows[j] & (uint16_t)(0x800u >> i)) {
                 gfx_px(fb, x + i, y + j, 1);
             }
         }
@@ -403,14 +410,9 @@ static void bt_icon(uint8_t *fb, int x, int y)
 
 static void bolt_icon_small(uint8_t *fb, int x, int y)
 {
-    /* 6x11 顶部状态栏小闪电（参考官方状态栏充电图标 0x3C178840 并适配 13 px 电池）。 */
-    static const uint8_t rows[11] = {
-        0x02, 0x06, 0x0E, 0x1C, 0x3C, 0x3F,
-        0x0F, 0x0E, 0x1C, 0x18, 0x10,
-    };
     for (int j = 0; j < 11; j++) {
         for (int i = 0; i < 6; i++) {
-            if (rows[j] & (uint8_t)(0x20u >> i)) {
+            if (k_bolt_icon_rows[j] & (uint8_t)(0x20u >> i)) {
                 gfx_px(fb, x + i, y + j, 1);
             }
         }
@@ -806,6 +808,220 @@ void mp_ui_read(uint8_t *fb, const mp_ui_state_t *st)
     }
 
     mp_ui_progress(fb, st->percent);
+}
+
+/* ------------------------------------------------------------------ *
+ * 竖屏阅读（122x250，逆时针旋转 90 度写入 250x122 逻辑帧，便于顺时针转 90 度观看）
+ * ------------------------------------------------------------------ */
+static inline void port_px(uint8_t *fb, int vx, int vy, int black)
+{
+    if (vx < 0 || vx >= MP_PORT_W || vy < 0 || vy >= MP_PORT_H) {
+        return;
+    }
+    gfx_px(fb, vy, (MP_FB_H - 1) - vx, black);
+}
+
+static void port_hline(uint8_t *fb, int vx0, int vx1, int vy, int black)
+{
+    if (vy < 0 || vy >= MP_PORT_H) {
+        return;
+    }
+    if (vx0 > vx1) {
+        int t = vx0;
+        vx0 = vx1;
+        vx1 = t;
+    }
+    if (vx0 < 0) {
+        vx0 = 0;
+    }
+    if (vx1 >= MP_PORT_W) {
+        vx1 = MP_PORT_W - 1;
+    }
+    for (int vx = vx0; vx <= vx1; vx++) {
+        port_px(fb, vx, vy, black);
+    }
+}
+
+static void port_vline(uint8_t *fb, int vx, int vy0, int vy1, int black)
+{
+    if (vx < 0 || vx >= MP_PORT_W) {
+        return;
+    }
+    if (vy0 > vy1) {
+        int t = vy0;
+        vy0 = vy1;
+        vy1 = t;
+    }
+    if (vy0 < 0) {
+        vy0 = 0;
+    }
+    if (vy1 >= MP_PORT_H) {
+        vy1 = MP_PORT_H - 1;
+    }
+    for (int vy = vy0; vy <= vy1; vy++) {
+        port_px(fb, vx, vy, black);
+    }
+}
+
+static void port_rect(uint8_t *fb, int vx, int vy, int w, int h, int black)
+{
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        port_hline(fb, vx, vx + w - 1, vy + j, black);
+    }
+}
+
+static void port_rrect_frame(uint8_t *fb, int vx, int vy, int w, int h, int black)
+{
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (w < 4 || h < 4) {
+        port_hline(fb, vx, vx + w - 1, vy, black);
+        port_hline(fb, vx, vx + w - 1, vy + h - 1, black);
+        port_vline(fb, vx, vy, vy + h - 1, black);
+        port_vline(fb, vx + w - 1, vy, vy + h - 1, black);
+        return;
+    }
+    port_hline(fb, vx + 1, vx + w - 2, vy, black);
+    port_hline(fb, vx + 1, vx + w - 2, vy + h - 1, black);
+    port_vline(fb, vx, vy + 1, vy + h - 2, black);
+    port_vline(fb, vx + w - 1, vy + 1, vy + h - 2, black);
+}
+
+static void port_number5x7_split(uint8_t *fb, int vx, int vy, unsigned v,
+                                 int split_vx)
+{
+    char buf[4];
+    int n = snprintf(buf, sizeof buf, "%u", v > 100 ? 100u : v);
+    if (n <= 0) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        const uint8_t *rows = k_digit5x7[(unsigned)(buf[i] - '0')];
+        int gx = vx + i * 6;
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = rows[row];
+            for (int col = 0; col < 5; col++) {
+                if (bits & (uint8_t)(0x10u >> col)) {
+                    int pvx = gx + col;
+                    port_px(fb, pvx, vy + row, pvx < split_vx ? 0 : 1);
+                }
+            }
+        }
+    }
+}
+
+static void port_bt_icon(uint8_t *fb, int vx, int vy)
+{
+    for (int j = 0; j < 13; j++) {
+        for (int i = 0; i < 12; i++) {
+            if (k_bt_icon_rows[j] & (uint16_t)(0x800u >> i)) {
+                port_px(fb, vx + i, vy + j, 1);
+            }
+        }
+    }
+}
+
+static void port_bolt_icon_small(uint8_t *fb, int vx, int vy)
+{
+    for (int j = 0; j < 11; j++) {
+        for (int i = 0; i < 6; i++) {
+            if (k_bolt_icon_rows[j] & (uint8_t)(0x20u >> i)) {
+                port_px(fb, vx + i, vy + j, 1);
+            }
+        }
+    }
+}
+
+static void port_battery(uint8_t *fb, int vx, int vy, uint8_t pct, uint8_t valid,
+                         uint8_t charging)
+{
+    if (pct > 100) {
+        pct = 100;
+    }
+    port_rrect_frame(fb, vx, vy, MP_BATT_W, MP_BATT_H, 1);
+    port_rect(fb, vx + MP_BATT_W, vy + 4, MP_BATT_CAP_W, MP_BATT_CAP_H, 1);
+
+    if (charging) {
+        port_bolt_icon_small(fb, vx - 7, vy + 1);
+    }
+    if (!valid) {
+        return;
+    }
+
+    int inner_w = MP_BATT_W - 4;
+    int fill_w = (inner_w * (int)pct + 50) / 100;
+    if (pct > 0 && fill_w == 0) {
+        fill_w = 1;
+    }
+    if (fill_w > 0) {
+        port_rect(fb, vx + 2, vy + 2, fill_w, MP_BATT_H - 4, 1);
+    }
+    char buf[4];
+    int n = snprintf(buf, sizeof buf, "%u", (unsigned)pct);
+    int w = n * 5 + (n - 1);
+    port_number5x7_split(fb, vx + (MP_BATT_W - w) / 2, vy + 3, (unsigned)pct,
+                         vx + 2 + fill_w);
+}
+
+static void port_status_bar(uint8_t *fb, const mp_ui_state_t *st)
+{
+    if (st->time_valid) {
+        char t[8];
+        int hh = st->hour < 24 ? (int)st->hour : 0;
+        int mm = st->min < 60 ? (int)st->min : 0;
+        snprintf(t, sizeof t, "%02d:%02d", hh, mm);
+        mp_gfx_text_rot90ccw(fb, &Inter_UI_16, MP_PORT_STATUS_X,
+                             MP_STATUS_TIME_TOP + UI_BASELINE, t, 1);
+    }
+    if (st->bt_on) {
+        port_bt_icon(fb, MP_PORT_BT_X, MP_BT_Y);
+    }
+    port_battery(fb, MP_PORT_BATT_X, MP_BATT_Y, st->battery, st->battery_valid,
+                 st->charging);
+    port_hline(fb, 0, MP_PORT_W - 1, MP_RULE_Y, 1);
+}
+
+static void port_progress(uint8_t *fb, uint8_t pct)
+{
+    if (pct > 100) {
+        pct = 100;
+    }
+    port_hline(fb, MP_PORT_PROGRESS_X,
+               MP_PORT_PROGRESS_X + MP_PORT_PROGRESS_W - 1,
+               MP_PORT_PROGRESS_Y + 1, 1);
+    int w = (MP_PORT_PROGRESS_W * (int)pct + 50) / 100;
+    if (pct > 0 && w == 0) {
+        w = 1;
+    }
+    if (w > 0) {
+        port_rect(fb, MP_PORT_PROGRESS_X, MP_PORT_PROGRESS_Y, w, MP_PROGRESS_H,
+                  1);
+    }
+}
+
+void mp_ui_read_portrait(uint8_t *fb, const mp_ui_state_t *st)
+{
+    if (!fb || !st) {
+        return;
+    }
+    port_status_bar(fb, st);
+
+    uint8_t n = st->line_count;
+    if (n > MP_PORT_READ_LINES) {
+        n = MP_PORT_READ_LINES;
+    }
+    int base_off = 12;
+    for (uint8_t i = 0; i < n; i++) {
+        int top = MP_PORT_READ_TOP + (int)i * MP_READ_STEP;
+        mp_text_draw_rot90ccw(fb, st->line[i], st->line_enc, MP_PORT_READ_X,
+                              top + base_off, MP_PORT_READ_W);
+    }
+
+    port_progress(fb, st->percent);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1683,6 +1899,16 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
     }
     if (st->screen == MP_SCREEN_LOW_BATT) {
         mp_ui_low_batt(fb);
+        return;
+    }
+
+    if (st->screen == MP_SCREEN_READ && st->read_portrait) {
+        mp_ui_read_portrait(fb, st);
+        if (st->bl_popup) {
+            mp_ui_backlight_popup(fb, st);
+        } else if (st->charge_popup) {
+            mp_ui_charge_popup(fb, st);
+        }
         return;
     }
 

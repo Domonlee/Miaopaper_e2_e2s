@@ -12,6 +12,7 @@
 
 #include "gfx.h"
 #include "mp_store.h"
+#include "reader_cfg.h"
 #include "text.h"
 
 #ifndef PROGMEM
@@ -211,6 +212,118 @@ void mp_text_draw_color(uint8_t *fb, const char *s, uint8_t enc, int x,
             /* A3 zone = full-width ASCII in the HZK16 file. */
             mp_hz_char_color(fb, 0xA3, (uint8_t)(c + 0x80), cx, y, black);
             cx += 16;
+        }
+    }
+}
+
+/* 竖屏画布像素逆时针旋转 90 度写入横屏逻辑帧：lx = vy, ly = (READER_FB_H - 1) - vx。 */
+static inline void rot90ccw_px(uint8_t *fb, int vx, int vy, int black)
+{
+    if (vx < 0 || vx >= READER_FB_H || vy < 0 || vy >= READER_FB_W) {
+        return;
+    }
+    gfx_px(fb, vy, (READER_FB_H - 1) - vx, black);
+}
+
+static void blit_bits_rot90ccw(uint8_t *fb, int vx, int vy, int w, int h,
+                               const uint8_t *bits, int black)
+{
+    size_t bit = 0;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++, bit++) {
+            if (bits[bit >> 3] & (uint8_t)(0x80u >> (bit & 7))) {
+                rot90ccw_px(fb, vx + i, vy + j, black);
+            }
+        }
+    }
+}
+
+static void hz_char_rot90ccw(uint8_t *fb, uint8_t hi, uint8_t lo, int vx, int vy,
+                             int black)
+{
+    const uint8_t *g = text_hz16_glyph(hi, lo);
+    if (!g) {
+        return;
+    }
+    for (int j = 0; j < 16; j++) {
+        uint16_t row = (uint16_t)(((uint16_t)g[j * 2] << 8) | g[j * 2 + 1]);
+        for (int i = 0; i < 16; i++) {
+            if (row & (uint16_t)(0x8000u >> i)) {
+                rot90ccw_px(fb, vx + i, vy + j, black);
+            }
+        }
+    }
+}
+
+void mp_gfx_text_rot90ccw(uint8_t *fb, const GFXfont *font, int vx,
+                          int vbaseline, const char *s, int black)
+{
+    if (!fb || !font || !s) {
+        return;
+    }
+    int cvx = vx;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        const GFXglyph *g = gfx_glyph(font, *p);
+        if (g && g->width && g->height) {
+            blit_bits_rot90ccw(fb, cvx + g->xOffset, vbaseline + g->yOffset,
+                               g->width, g->height,
+                               font->bitmap + g->bitmapOffset, black);
+        }
+        cvx += gfx_adv(font, *p);
+    }
+}
+
+void mp_text_draw_rot90ccw(uint8_t *fb, const char *s, uint8_t enc, int vx,
+                           int vbaseline, int max_w)
+{
+    if (!fb || !s) {
+        return;
+    }
+    if (enc != MP_ENC_GB2312) {
+        char clipped[81];
+        int ci = 0;
+        int cvx = 0;
+        const GFXfont *font = &Dialog_plain_16;
+        for (const unsigned char *p = (const unsigned char *)s;
+             *p && ci < (int)(sizeof(clipped) - 1); p++) {
+            if (*p == '\r' || *p == '\n') {
+                continue;
+            }
+            int adv = gfx_adv(font, *p);
+            if (max_w > 0 && cvx + adv > max_w) {
+                break;
+            }
+            clipped[ci++] = (char)*p;
+            cvx += adv;
+        }
+        clipped[ci] = '\0';
+        mp_gfx_text_rot90ccw(fb, font, vx, vbaseline, clipped, 1);
+        return;
+    }
+
+    int cvx = vx;
+    int vy = vbaseline - 12;
+    for (const unsigned char *p = (const unsigned char *)s; *p;) {
+        if (p[0] >= 0xA1 && p[1] >= 0xA1) {
+            if (max_w > 0 && cvx - vx + 16 > max_w) {
+                break;
+            }
+            hz_char_rot90ccw(fb, p[0], p[1], cvx, vy, 1);
+            cvx += 16;
+            p += 2;
+        } else {
+            unsigned c = *p++;
+            if (c == '\r' || c == '\n') {
+                continue;
+            }
+            if (c < 0x20 || c > 0x7E) {
+                c = ' ';
+            }
+            if (max_w > 0 && cvx - vx + 16 > max_w) {
+                break;
+            }
+            hz_char_rot90ccw(fb, 0xA3, (uint8_t)(c + 0x80), cvx, vy, 1);
+            cvx += 16;
         }
     }
 }

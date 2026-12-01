@@ -352,15 +352,15 @@ static void test_t01_boot_about_and_hw_adapt(void)
     CHECK(sim_hal_display_frames() >= 1u);
     CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
 
-    /* 时钟屏按左键进设置，核验 E2S 具备 7 行（含背光项）。 */
+    /* 时钟屏按左键进设置，核验 E2S 具备 8 行（含阅读方向与背光项）。 */
     press_click(KEY_PREV);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
     mp_ui_state_t ui;
     CHECK(mp_app_view(&ui));
-    CHECK_EQ_U(ui.row_count, 7u);
+    CHECK_EQ_U(ui.row_count, 8u);
 
-    /* 移到第 5 行（关于）并确认进入，校验版本号与构建日期格式化为 YYYY-MM-DD。 */
-    for (int i = 0; i < 5; i++) {
+    /* 移到第 6 行（关于）并确认进入，校验版本号与构建日期格式化为 YYYY-MM-DD。 */
+    for (int i = 0; i < 6; i++) {
         press_click(KEY_NEXT);
     }
     press_ok_single();
@@ -388,7 +388,7 @@ static void test_t01b_e2_no_backlight_and_storage_err(void)
     CHECK_EQ_U(mp_app_state.has_backlight, 0u);
     CHECK_EQ_U(mp_settings.ble_enabled, 1u);
 
-    /* 恢复 SD 在线，按 OK 键触发错误页重试应正常回到 CLOCK 且设置页为 6 行。 */
+    /* 恢复 SD 在线，按 OK 键触发错误页重试应正常回到 CLOCK 且设置页为 7 行。 */
     sim_hal_set_sd_ok(true);
     press_ok_single();
     CHECK_EQ_U(mp_app_state.storage_ok, 1u);
@@ -398,7 +398,8 @@ static void test_t01b_e2_no_backlight_and_storage_err(void)
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
     mp_ui_state_t ui;
     CHECK(mp_app_view(&ui));
-    CHECK_EQ_U(ui.row_count, 6u);
+    CHECK_EQ_U(ui.row_count, 7u);
+    CHECK(strcmp(ui.row[3].label, "阅读方向") == 0);
 
     /* 无背光机型长按胶囊菜单键（FUNC）绝不能弹出背光浮窗。 */
     press_long(KEY_FUNC);
@@ -1209,8 +1210,8 @@ static void test_t09_leap_year_and_time_set(void)
 
     /* 按键走完设置页 -> 时间设置 5 步 -> TIME_DONE -> 自动返回 SETTINGS */
     press_click(KEY_PREV); /* CLOCK -> SETTINGS */
-    for (int i = 0; i < 4; i++) {
-        press_click(KEY_NEXT); /* index 4 = 时间设置 */
+    for (int i = 0; i < 5; i++) {
+        press_click(KEY_NEXT); /* index 5 = 时间设置 */
     }
     press_ok_single();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_TIME_SET);
@@ -1578,9 +1579,9 @@ static void test_t13_restore_stock_flow_and_safety(void)
     };
     sim_hal_flash_set_write_guard(allow, 1);
 
-    /* 进入设置 -> 第 6 项（恢复原厂固件） -> 单击 OK 进确认页 */
+    /* 进入设置 -> 第 7 项（恢复原厂固件） -> 单击 OK 进确认页 */
     press_click(KEY_PREV);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         press_click(KEY_NEXT);
     }
     press_ok_single();
@@ -2332,6 +2333,236 @@ static void test_t18_ble_toggle_restart_and_error_rollback(void)
 }
 
 /* ------------------------------------------------------------------ *
+ * T19：阅读方向（横屏/竖屏）设置、顺时针 90 度旋转排版与全链路交互
+ * ------------------------------------------------------------------ */
+static void test_t19_read_direction_portrait_and_rotation(void)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    sim_hal_set_battery(64, 3880, true, true);
+    mp_app_boot();
+
+    /* 1) 默认横屏，且兼容旧版 settings.bin（buf[10] == 0x00）自动解析为横屏 */
+    CHECK_EQ_U(mp_settings.read_dir, MP_READ_DIR_LANDSCAPE);
+    uint8_t legacy_set[16];
+    memset(legacy_set, 0, sizeof(legacy_set));
+    legacy_set[0] = 'M'; legacy_set[1] = 'P'; legacy_set[2] = 'S'; legacy_set[3] = '1';
+    legacy_set[4] = 1; /* ble_enabled */
+    legacy_set[5] = 2; /* sleep_timeout_idx = 3分钟 */
+    legacy_set[10] = 0; /* 旧版保留字节恒为 0 -> 默认横屏 */
+    uint8_t x = 0;
+    for (int i = 0; i < 15; i++) {
+        x ^= legacy_set[i];
+    }
+    legacy_set[15] = x;
+    FILE *sf = fopen("./mp/settings.bin", "wb");
+    CHECK(sf != NULL);
+    CHECK(fwrite(legacy_set, 1, sizeof(legacy_set), sf) == sizeof(legacy_set));
+    fclose(sf);
+    CHECK_EQ_U(mp_settings_load(), 0);
+    CHECK_EQ_U(mp_settings.read_dir, MP_READ_DIR_LANDSCAPE);
+
+    /* 2) 上传一本长中文书和一本长英文书（均需足以在竖屏下排满 12 行并翻页） */
+    sim_hal_ble_connect(true, 247);
+    static const char k_cn_para[] =
+        /* 满纸荒唐言，一把辛酸泪。都云作者痴，谁解其中味？ */
+        "\xC2\xFA\xD6\xBD\xBB\xC4\xCC\xC6\xD1\xD4\xA3\xAC"
+        "\xD2\xBB\xB0\xD1\xD0\xC1\xCB\xE1\xC0\xE1\xA1\xA3"
+        "\xB6\xBC\xD4\xC6\xD7\xF7\xD5\xDF\xB3\xD5\xA3\xAC"
+        "\xCB\xAD\xBD\xE2\xC6\xE4\xD6\xD0\xCE\xB6\xA3\xBF\n"
+        /* 此开卷第一回也，作者自云因曾历过一番梦幻之后， */
+        "\xB4\xCB\xBF\xAA\xBE\xED\xB5\xDA\xD2\xBB\xBB\xD8\xD2\xB2\xA3\xAC"
+        "\xD7\xF7\xD5\xDF\xD7\xD4\xD4\xC6\xD2\xF2\xD4\xF8\xC0\xFA\xB9\xFD"
+        "\xD2\xBB\xB7\xAC\xC3\xCE\xBB\xC3\xD6\xAE\xBA\xF3\xA3\xAC\n";
+    char cn_book[2048];
+    size_t cn_len = 0;
+    for (int r = 0; r < 12; r++) {
+        size_t plen = strlen(k_cn_para);
+        CHECK(cn_len + plen < sizeof(cn_book));
+        memcpy(cn_book + cn_len, k_cn_para, plen);
+        cn_len += plen;
+    }
+
+    char en_book[4096];
+    size_t en_len = 0;
+    for (int i = 0; i < 40; i++) {
+        int n = snprintf(en_book + en_len, sizeof(en_book) - en_len,
+                         "Call me Ishmael. Line %02d for portrait reading mode wrap check.\n",
+                         i);
+        CHECK(n > 0 && (size_t)n < sizeof(en_book) - en_len);
+        en_len += (size_t)n;
+    }
+
+    uint16_t slot_cn = ble_upload_book("\xBA\xEC\xC2\xA5\xC3\xCE",
+                                       (const uint8_t *)cn_book,
+                                       (uint32_t)cn_len, MP_ENC_GB2312);
+    uint16_t slot_en = ble_upload_book("Moby Dick",
+                                       (const uint8_t *)en_book,
+                                       (uint32_t)en_len, MP_ENC_ASCII);
+    sim_hal_ble_connect(false, 247);
+
+    /* 3) 设置页确认 E2S 第 3 项为“阅读方向 / 横屏”，切换为“竖屏”并验证持久化 */
+    press_click(KEY_PREV); /* CLOCK -> SETTINGS */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    for (int i = 0; i < 3; i++) {
+        press_click(KEY_NEXT);
+    }
+    CHECK_EQ_U(mp_app_state.set_sel, 3u);
+    mp_ui_state_t ui;
+    CHECK(mp_app_view(&ui));
+    CHECK(strcmp(ui.row[3].label, "阅读方向") == 0);
+    CHECK(strcmp(ui.row[3].value, "横屏") == 0);
+
+    press_ok_single(); /* 切换为 竖屏 */
+    CHECK_EQ_U(mp_settings.read_dir, MP_READ_DIR_PORTRAIT);
+    CHECK(mp_app_view(&ui));
+    CHECK(strcmp(ui.row[3].value, "竖屏") == 0);
+
+    mp_settings_defaults();
+    CHECK_EQ_U(mp_settings_load(), 0);
+    CHECK_EQ_U(mp_settings.read_dir, MP_READ_DIR_PORTRAIT);
+
+    /* 设置页保持横屏未旋转（y=18 整行 250 px 黑线） */
+    const uint8_t *fb = sim_hal_last_fb();
+    for (int lx = 0; lx < MP_FB_W; lx++) {
+        CHECK(fb_px_black(fb, lx, MP_RULE_Y));
+    }
+
+    /* 4) 返回时钟进入书库打开中文书：竖屏 12 行 × 112 px（7 字/行），逐区校验旋转方向 */
+    press_click(KEY_MENU); /* SETTINGS -> CLOCK */
+    press_click(KEY_NEXT); /* CLOCK -> SELECT */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SELECT);
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_portrait, 0u);
+    for (int lx = 0; lx < MP_FB_W; lx++) {
+        CHECK(fb_px_black(sim_hal_last_fb(), lx, MP_RULE_Y));
+    }
+
+    press_ok_single(); /* SELECT -> READ (slot_cn) */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.book_idx, slot_cn);
+    CHECK_EQ_U(mp_app_state.page.lines, MP_PORT_READ_LINES);
+    for (uint8_t i = 0; i < mp_app_state.page.lines; i++) {
+        CHECK(mp_app_state.page.line_w[i] <= MP_PORT_MAX_LINE_W);
+    }
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_portrait, 1u);
+    CHECK_EQ_U(ui.line_count, MP_PORT_READ_LINES);
+    CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
+
+    /* 像素坐标映射校验（顺时针 90° 观看 -> 逻辑帧逆时针 90° 绘制）：
+     *   - 状态栏分隔线 vy=18 -> lx=18 整列全黑、lx=19 全白
+     *   - 竖屏右上电池 vx=89..116, vy=2..14 -> lx=2..14, ly=5..32 有墨迹
+     *   - 竖屏左上时间 vx=5..48, vy=3..14 -> lx=3..14, ly=73..116 有墨迹
+     *   - 第 0 行正文 vy=24..39 -> lx=24..39 有墨迹；第 11 行正文 vy=222..237 -> lx=222..237 有墨迹
+     *   - 底部进度条 lx=247, ly=5..116 两端有黑线，lx=248..249 全白 */
+    fb = sim_hal_last_fb();
+    for (int ly = 0; ly < MP_FB_H; ly++) {
+        CHECK(fb_px_black(fb, MP_RULE_Y, ly));
+        CHECK(!fb_px_black(fb, MP_RULE_Y + 1, ly));
+    }
+    CHECK(fb_rect_ink(fb, 2, 5, 14, 32) > 30);
+    CHECK(fb_rect_ink(fb, 3, 73, 14, 116) > 20);
+    CHECK(fb_rect_ink(fb, 24, 10, 39, 116) > 40);
+    CHECK(fb_rect_ink(fb, 222, 10, 237, 116) > 40);
+    CHECK(fb_px_black(fb, MP_PORT_PROGRESS_Y + 1, (MP_FB_H - 1) - MP_PORT_PROGRESS_X));
+    CHECK(fb_px_black(fb, MP_PORT_PROGRESS_Y + 1,
+                      (MP_FB_H - 1) - (MP_PORT_PROGRESS_X + MP_PORT_PROGRESS_W - 1)));
+    CHECK_EQ_U(fb_rect_ink(fb, 248, 0, 249, 121), 0);
+
+    /* 5) 翻页验证全部 12 行字数统计与清历史栈后反推上一页 */
+    uint32_t expected_chars = 0;
+    for (uint8_t r = 0; r < mp_app_state.page.lines; r++) {
+        const uint8_t *s = mp_app_state.page.raw[r];
+        uint8_t lead = 0;
+        for (size_t k = 0; s[k] != '\0'; k++) {
+            uint8_t c = s[k];
+            if (lead) {
+                expected_chars++;
+                lead = 0;
+            } else if (c >= 0xA1u) {
+                lead = 1;
+            } else if (c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+                expected_chars++;
+            }
+        }
+    }
+    uint32_t p1 = mp_app_state.char_pos;
+    uint32_t chars0 = mp_stats.read_chars;
+    press_click(KEY_NEXT); /* 下一页 */
+    uint32_t p2 = mp_app_state.char_pos;
+    CHECK(p2 > p1);
+    CHECK_EQ_U(mp_stats.read_chars - chars0, expected_chars);
+
+    /* 清空历史栈强制走 mp_page_prev_start_cfg()，应精确回到第一页 p1 */
+    mp_page_hist_reset();
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.char_pos, p1);
+
+    /* 6) 竖屏阅读时进入 书籍信息/目录/跳转 保持横屏，且跳转 100% 正常定位竖屏末页 */
+    press_click(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_BOOK_INFO);
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_portrait, 0u);
+    for (int lx = 0; lx < MP_FB_W; lx++) {
+        CHECK(fb_px_black(sim_hal_last_fb(), lx, MP_RULE_Y));
+    }
+
+    press_click(KEY_NEXT); /* 焦点移到 跳转 */
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_JUMP);
+    mp_app_state.jump_pct = 100;
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.page.at_end, 1u);
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_portrait, 1u);
+
+    /* 7) 竖屏阅读叠加 快捷背光浮窗 与 充电浮窗 无越界，返回横屏后恢复 5 行 × 246 px */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
+    press_click(KEY_MENU);
+    CHECK_EQ_U(mp_app_state.bl_popup, 0u);
+
+    sim_hal_set_charging(false, true);
+    advance_ticks(100, 100);
+    sim_hal_set_charging(true, true);
+    advance_ticks(100, 100);
+    CHECK_EQ_U(mp_app_state.charge_popup, 1u);
+    CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
+    sim_hal_set_charging(false, true);
+    advance_ticks(100, 100);
+    CHECK_EQ_U(mp_app_state.charge_popup, 0u);
+
+    press_click(KEY_MENU); /* READ -> SELECT */
+    press_click(KEY_NEXT); /* 选择英文书 */
+    press_ok_single();     /* 打开英文书验证竖屏 ASCII 分页 */
+    CHECK_EQ_U(mp_app_state.book_idx, slot_en);
+    CHECK_EQ_U(mp_app_state.page.lines, MP_PORT_READ_LINES);
+    for (uint8_t i = 0; i < mp_app_state.page.lines; i++) {
+        CHECK(mp_app_state.page.line_w[i] <= MP_PORT_MAX_LINE_W + MP_ASCII_MIN_W);
+    }
+
+    press_click(KEY_MENU); /* SELECT */
+    press_click(KEY_MENU); /* CLOCK */
+    press_click(KEY_PREV); /* SETTINGS */
+    for (int i = 0; i < 3; i++) {
+        press_click(KEY_NEXT);
+    }
+    press_ok_single(); /* 竖屏 -> 横屏 */
+    CHECK_EQ_U(mp_settings.read_dir, MP_READ_DIR_LANDSCAPE);
+    press_click(KEY_MENU); /* CLOCK */
+    press_click(KEY_NEXT); /* SELECT */
+    press_ok_single();     /* 回到 READ 横屏 */
+    CHECK_EQ_U(mp_app_state.page.lines, MP_READ_LINES);
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_portrait, 0u);
+    CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
+    sim_hal_shutdown();
+}
+
+/* ------------------------------------------------------------------ *
  * 测试运行器（每项在独立 fork 子进程与独立临时目录中执行）
  * ------------------------------------------------------------------ */
 typedef struct {
@@ -2362,6 +2593,7 @@ static const fw_test_t k_tests[] = {
     { "T16",  "真实 power_filter 电量防抖 / 插拔 ±20% IR 补偿 / 快车道", test_t16_power_filter_debounce_and_ir_comp },
     { "T17",  "屏幕周期页内合并 GC / 微调页暂缓全刷 / 关闭空闲突袭",     test_t17_display_gc_policy_and_interactive_defer },
     { "T18",  "蓝牙关闭重开 / 连接态关栈清残留 / 启动失败状态回退",      test_t18_ble_toggle_restart_and_error_rollback },
+    { "T19",  "阅读方向（横屏/竖屏）设置与顺时针 90 度旋转排版/分页/持久化", test_t19_read_direction_portrait_and_rotation },
 };
 
 int main(int argc, char **argv)

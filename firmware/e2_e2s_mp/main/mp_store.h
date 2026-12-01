@@ -10,7 +10,7 @@
  *   font.bin        上传字库（可选，默认使用内置 HZK16）
  *   lock.bin        4000 B 锁屏图 + 0xAA 标志 @0x0FF0
  *   progress.bin    N × 8 B {0x5A, idx_lo, pos[4], idx_hi, xor}
- *   settings.bin    蓝牙/锁屏/局刷/GC/锁屏展示/背光设置
+ *   settings.bin    蓝牙/锁屏/局刷/GC/锁屏展示/背光/阅读方向设置
  *   stats.bin       累计阅读统计（累计阅读秒数 / 累计阅读字数）
  *
  * 仅写 /sdcard/mp，不碰 NVS 与内部 Flash。
@@ -41,6 +41,9 @@
 #define MP_LOCK_DISP_STATS 0  /* 锁屏展示：阅读数据 */
 #define MP_LOCK_DISP_IMAGE 1  /* 锁屏展示：锁屏图 */
 
+#define MP_READ_DIR_LANDSCAPE 0  /* 阅读方向：横屏（默认） */
+#define MP_READ_DIR_PORTRAIT  1  /* 阅读方向：竖屏（顺时针旋转 90 度阅读） */
+
 typedef struct {
     uint8_t flags;
     char title[MP_TITLE_MAX + 1];
@@ -56,6 +59,7 @@ typedef struct {
     uint8_t gc_interval_idx;
     uint8_t lock_display;
     uint8_t backlight_level;   /* 背光亮度 0..3（0=关） */
+    uint8_t read_dir;          /* 阅读方向 0=横屏 1=竖屏 */
 } mp_settings_t;
 
 typedef struct {

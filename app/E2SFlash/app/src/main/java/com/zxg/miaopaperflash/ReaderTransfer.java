@@ -14,13 +14,13 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.util.Log;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Locale;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -36,7 +36,7 @@ import java.util.function.BooleanSupplier;
  */
 @SuppressLint("MissingPermission")
 final class ReaderTransfer {
-    private static final String TAG = "E2S-XFER";
+    private static final String TAG = "XFER";
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static final UUID SVC_MAIN = UUID.fromString("0000221f-0000-1000-8000-00805f9b34fb");
@@ -88,6 +88,8 @@ final class ReaderTransfer {
         if (bookData == null || bookData.length < 16 || bookData.length > 7 * 1024 * 1024) {
             throw new IOException("电子书体积超出支持范围");
         }
+        AppLog.i(TAG, "开始传书 addr=" + AppLog.maskAddress(device.getAddress())
+                + " titleLen=" + titleBytes.length + " bytes=" + bookData.length + " enc=" + enc);
 
         listener.onStage("连接阅读器…", "", null);
         Session s = openSession(context, device);
@@ -111,12 +113,15 @@ final class ReaderTransfer {
             s.writeMain(beginPkt, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
             byte[] ack = s.awaitNotify(OP_BOOK_BEGIN, 6_000);
             if (ack == null || ack.length < 2) {
+                AppLog.w(TAG, "OP_BOOK_BEGIN 无响应");
                 throw new IOException("设备无响应");
             }
             int st = ack[1] & 0xFF;
             if (st != ST_OK) {
+                AppLog.w(TAG, "OP_BOOK_BEGIN 被拒 st=0x" + String.format(Locale.US, "%02X", st));
                 throw new IOException(bookStatusError(st));
             }
+            AppLog.i(TAG, "OP_BOOK_BEGIN 已允许，开始流式传输");
 
             streamBookData(s, bookData, listener);
 
@@ -125,12 +130,15 @@ final class ReaderTransfer {
             s.writeMain(new byte[]{(byte) OP_BOOK_END}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
             byte[] endAck = s.awaitNotify(OP_BOOK_END, 12_000);
             if (endAck == null || endAck.length < 6) {
+                AppLog.w(TAG, "OP_BOOK_END 等待确认超时");
                 throw new IOException("等待保存确认超时");
             }
             int endSt = endAck[1] & 0xFF;
             int written = ((endAck[3] & 0xFF) << 16)
                     | ((endAck[4] & 0xFF) << 8)
                     | (endAck[5] & 0xFF);
+            AppLog.i(TAG, "OP_BOOK_END st=0x" + String.format(Locale.US, "%02X", endSt)
+                    + " written=" + written + "/" + total);
             if (endSt != ST_OK || written != total) {
                 throw new IOException("校验失败（已收 " + written + " / " + total + " B）");
             }
@@ -145,6 +153,9 @@ final class ReaderTransfer {
         if (lockData == null || lockData.length != LOCK_IMAGE_BYTES) {
             throw new IOException("锁屏图大小必须为 4000 B");
         }
+        AppLog.i(TAG, "开始传锁屏图 addr=" + AppLog.maskAddress(device.getAddress())
+                + " bytes=" + lockData.length);
+        long startMs = SystemClock.elapsedRealtime();
 
         listener.onStage("连接阅读器…", "", null);
         Session s = openSession(context, device);
@@ -163,15 +174,18 @@ final class ReaderTransfer {
             s.writeMain(begin, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
             byte[] bAck = s.awaitNotify(OP_LOCK_BEGIN, 5_000);
             if (bAck == null || bAck.length < 2) {
+                AppLog.w(TAG, "OP_LOCK_BEGIN 无响应");
                 throw new IOException("设备无响应");
             }
             int st = bAck[1] & 0xFF;
             if (st != ST_OK) {
+                AppLog.w(TAG, "OP_LOCK_BEGIN 被拒 st=0x" + String.format(Locale.US, "%02X", st));
                 throw new IOException(lockStatusError(st));
             }
 
             // 头部 3 B（0x31 + off u16 BE），按 MTU 安全切分，逐包确认。
             int chunkMax = Math.max(16, Math.min(200, s.mtu - 6));
+            AppLog.i(TAG, "OP_LOCK_BEGIN 已允许 chunkMax=" + chunkMax + " mtu=" + s.mtu);
             int off = 0;
             while (off < LOCK_IMAGE_BYTES) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -189,6 +203,7 @@ final class ReaderTransfer {
                 byte[] dAck = s.awaitNotify(OP_LOCK_DATA, 5_000);
                 if (dAck == null || dAck.length < 2 || (dAck[1] & 0xFF) != ST_OK) {
                     int dst = (dAck != null && dAck.length >= 2) ? (dAck[1] & 0xFF) : ST_FAIL;
+                    AppLog.w(TAG, "OP_LOCK_DATA 失败 off=" + off + " st=0x" + String.format(Locale.US, "%02X", dst));
                     throw new IOException("写入锁屏图失败：" + lockStatusError(dst));
                 }
                 off += take;
@@ -205,8 +220,11 @@ final class ReaderTransfer {
             byte[] eAck = s.awaitNotify(OP_LOCK_END, 6_000);
             if (eAck == null || eAck.length < 2 || (eAck[1] & 0xFF) != ST_OK) {
                 int est = (eAck != null && eAck.length >= 2) ? (eAck[1] & 0xFF) : ST_FAIL;
+                AppLog.w(TAG, "OP_LOCK_END 失败 st=0x" + String.format(Locale.US, "%02X", est));
                 throw new IOException("保存锁屏图失败：" + lockStatusError(est));
             }
+            AppLog.i(TAG, String.format(Locale.US, "锁屏图应用成功 耗时=%.2f s",
+                    (SystemClock.elapsedRealtime() - startMs) / 1000f));
         } finally {
             s.close();
         }
@@ -217,6 +235,7 @@ final class ReaderTransfer {
         int chunkMax = Math.max(16, Math.min(243, s.mtu - 4));
         // 固件收包队列深 48：把在途窗口控制在 16 包 / 4 KiB 以内，杜绝队列溢出丢包。
         int windowBytes = Math.min(4096, Math.max(chunkMax * 4, chunkMax * 16));
+        AppLog.i(TAG, "传书流控参数 mtu=" + s.mtu + " chunkMax=" + chunkMax + " windowBytes=" + windowBytes);
 
         int sent = 0;
         int acked = 0;
@@ -232,10 +251,12 @@ final class ReaderTransfer {
             if ((sent - acked) >= windowBytes) {
                 byte[] ntf = s.awaitNotify(OP_BOOK_DATA, WINDOW_TIMEOUT_MS);
                 if (ntf == null) {
+                    AppLog.w(TAG, "传书水位超时 sent=" + sent + " acked=" + acked);
                     throw new IOException("传输超时，设备未确认进度");
                 }
                 int w = parseU24Watermark(ntf);
                 if (w == 0 && sent > chunkMax) {
+                    AppLog.w(TAG, "设备主动中止接收书籍 sent=" + sent + " acked=" + acked);
                     throw new IOException("设备中止了接收，请重试");
                 }
                 if (w > acked) {
@@ -277,6 +298,10 @@ final class ReaderTransfer {
                 acked = w;
             }
         }
+        long elapsedMs = Math.max(100L, SystemClock.elapsedRealtime() - startMs);
+        float avgKbps = (total / 1024f) / (elapsedMs / 1000f);
+        AppLog.i(TAG, String.format(Locale.US, "传书流发送结束 total=%d B acked=%d 耗时=%.2f s 均速=%.1f KB/s",
+                total, acked, elapsedMs / 1000f, avgKbps));
     }
 
     private static int drainBookWatermarks(Session s, int curAcked, int sent, int chunkMax) throws IOException {
@@ -307,9 +332,12 @@ final class ReaderTransfer {
             byte[] rsp = s.awaitNotify(OP_OTA_INFO, 800);
             if (rsp != null && rsp.length >= 9 && (rsp[1] & 0xFF) == ST_OK) {
                 boolean locked = ((rsp[8] & 0xFF) & (1 << 3)) != 0;
+                AppLog.i(TAG, "锁屏预检 0x50 locked=" + locked);
                 if (locked) {
                     throw new IOException("阅读器已锁屏，请先解锁");
                 }
+            } else {
+                AppLog.i(TAG, "锁屏预检 0x50 无响应或不支持，继续传输");
             }
         } catch (IOException e) {
             if (e.getMessage() != null && e.getMessage().contains("锁屏")) {
@@ -395,6 +423,7 @@ final class ReaderTransfer {
     }
 
     private static Session openSession(Context context, BluetoothDevice device) throws IOException {
+        AppLog.i(TAG, "打开传输 BLE 会话 addr=" + AppLog.maskAddress(device.getAddress()));
         awaitCooldown();
         try {
             return openSingle(context, device, false, CONNECT_TIMEOUT_MS);
@@ -402,7 +431,7 @@ final class ReaderTransfer {
             throw e;
         } catch (IOException first) {
             if (Thread.currentThread().isInterrupted()) throw first;
-            Log.w(TAG, "直连失败，改用 autoConnect 重试: " + first.getMessage());
+            AppLog.w(TAG, "直连失败，改用 autoConnect 重试: " + first.getMessage());
             sleepInterruptedly(300L);
             awaitCooldown();
             return openSingle(context, device, true, FALLBACK_TIMEOUT_MS);
@@ -411,6 +440,7 @@ final class ReaderTransfer {
 
     private static Session openSingle(Context context, BluetoothDevice device,
                                       boolean autoConnect, long timeoutMs) throws IOException {
+        AppLog.i(TAG, "尝试传输 GATT 建链 autoConnect=" + autoConnect + " timeoutMs=" + timeoutMs);
         Session s = new Session();
         boolean ok = false;
         try {
@@ -418,6 +448,7 @@ final class ReaderTransfer {
             ok = true;
             return s;
         } catch (RuntimeException e) {
+            AppLog.e(TAG, "传输 GATT 建链发生运行时异常", e);
             throw new IOException("蓝牙连接失败", e);
         } finally {
             if (!ok) s.close();
@@ -466,11 +497,12 @@ final class ReaderTransfer {
                 try {
                     perform(Stage.MTU, IO_TIMEOUT_MS, () -> gatt.requestMtu(247));
                 } catch (IOException e) {
-                    Log.w(TAG, "MTU 协商降级至 " + mtu + ": " + e.getMessage());
+                    AppLog.w(TAG, "MTU 协商降级至 " + mtu + ": " + e.getMessage());
                     failure = null;
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                AppLog.i(TAG, "传输 GATT 就绪 mtu=" + mtu + " rxtx=" + (rxtxChr != null));
             }
         }
 
@@ -672,6 +704,7 @@ final class ReaderTransfer {
             @Override
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 synchronized (Session.this) {
+                    AppLog.i(TAG, "传输 GATT 状态变化 status=" + status + " newState=" + newState + " closed=" + closed);
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                         connected = true;
                         finish(Stage.CONNECT, BluetoothGatt.GATT_SUCCESS);

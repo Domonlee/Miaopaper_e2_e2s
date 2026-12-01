@@ -14,7 +14,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.util.Log;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -23,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -37,7 +37,7 @@ import java.util.function.BooleanSupplier;
  */
 @SuppressLint("MissingPermission")
 final class ReaderOtaFlasher {
-    private static final String TAG = "E2S-MPOTA";
+    private static final String TAG = "MPOTA";
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static final UUID SVC_MAIN = UUID.fromString("0000221f-0000-1000-8000-00805f9b34fb");
@@ -123,6 +123,10 @@ final class ReaderOtaFlasher {
             throw new IOException("固件体积过小，不是有效的阅读器镜像");
         }
         byte[] fullSha256 = sha256(firmware);
+        AppLog.i(TAG, "开始阅读器 OTA target=" + AppLog.maskAddress(device.getAddress())
+                + " fwBytes=" + firmware.length
+                + " fullSha=" + AppLog.shortHex(fullSha256, 8)
+                + " expectedElf=" + AppLog.shortHex(expectedAppElfSha256, 8));
 
         listener.onStage("连接阅读器…", "", null);
         Session session = openSession(context, device, false, DIRECT_CONNECT_TIMEOUT_MS, FALLBACK_CONNECT_TIMEOUT_MS);
@@ -132,15 +136,19 @@ final class ReaderOtaFlasher {
             listener.onStage("检查设备…", "", null);
             DeviceInfo info = queryInfo(session);
             if (info.locked()) {
+                AppLog.w(TAG, "设备已锁屏，中止 OTA");
                 throw new IOException("阅读器已锁屏，请先解锁");
             }
             if (!info.stageOk()) {
+                AppLog.w(TAG, "暂存区未就绪 flags=0x" + String.format(Locale.US, "%02X", info.flags));
                 throw new IOException("暂存区未就绪，无法更新");
             }
             if (firmware.length > info.maxSize) {
+                AppLog.w(TAG, "固件超限 fw=" + firmware.length + " maxSize=" + info.maxSize);
                 throw new IOException("固件过大（上限 " + (info.maxSize / 1024) + " KB）");
             }
             if (!info.charging() && info.battPct != 0xFF && info.battPct < 20) {
+                AppLog.w(TAG, "电量不足 battPct=" + info.battPct + "%");
                 throw new IOException("电量不足（" + info.battPct + "%），需 ≥20% 或充电中");
             }
 
@@ -148,6 +156,8 @@ final class ReaderOtaFlasher {
             int[] params = sendBegin(session, firmware.length, fullSha256);
             int chunkMax = Math.max(16, Math.min(params[0], Math.max(16, session.mtu - 7)));
             int windowBytes = Math.max(512, Math.min(params[1], 8192));
+            AppLog.i(TAG, "OP_BEGIN 协商完成 peerChunk=" + params[0] + " peerWin=" + params[1]
+                    + " mtu=" + session.mtu + " -> chunkMax=" + chunkMax + " windowBytes=" + windowBytes);
             transferStarted = true;
 
             streamData(session, firmware, chunkMax, windowBytes, listener);
@@ -156,8 +166,10 @@ final class ReaderOtaFlasher {
             sendEnd(session);
             verifiedApplied = true;
         } catch (IOException e) {
+            AppLog.w(TAG, "OTA 传输阶段异常: " + e.getMessage());
             if (transferStarted && !verifiedApplied) {
                 try {
+                    AppLog.i(TAG, "尝试发送 OP_ABORT 取消阅读器端暂存写入");
                     session.writePacket(new byte[]{(byte) OP_ABORT},
                             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
                 } catch (IOException ignored) {
@@ -170,6 +182,7 @@ final class ReaderOtaFlasher {
         }
 
         // 设备端已校验完毕，正在纯 IRAM 覆写当前第三方槽（约 4~6 秒）并重启。
+        AppLog.i(TAG, "设备端校验通过，等待覆写与重启 5 秒…");
         listener.onStage("写入并重启…", "请勿断电", null);
         sleepInterruptedly(5_000);
 
@@ -179,12 +192,18 @@ final class ReaderOtaFlasher {
             try {
                 DeviceInfo after = queryInfo(verifySession);
                 if (expectedAppElfSha256 != null && after.appElfSha256 != null) {
-                    if (Arrays.equals(expectedAppElfSha256, after.appElfSha256)) {
+                    boolean match = Arrays.equals(expectedAppElfSha256, after.appElfSha256);
+                    AppLog.i(TAG, "重启后 ELF SHA-256 比对 match=" + match
+                            + " got=" + AppLog.shortHex(after.appElfSha256, 8)
+                            + " expected=" + AppLog.shortHex(expectedAppElfSha256, 8)
+                            + " afterVersion=" + after.version);
+                    if (match) {
                         String ver = after.version.isEmpty() ? "新版本" : "v" + after.version;
                         return new Result(true, "更新完成", ver);
                     }
                     return new Result(false, "版本未变化", "请检查电量后重试");
                 }
+                AppLog.i(TAG, "重启回连成功，无 ELF SHA-256 字段，按已上线完成 afterVersion=" + after.version);
                 return new Result(true, "更新完成", "已重新上线");
             } finally {
                 verifySession.close();
@@ -192,6 +211,7 @@ final class ReaderOtaFlasher {
         } catch (InterruptedIOException e) {
             throw e;
         } catch (IOException e) {
+            AppLog.w(TAG, "重启后验证回连失败: " + e.getMessage());
             return new Result(false, "已写入，未确认回连", "等待阅读器重启完成即可");
         }
     }
@@ -201,10 +221,12 @@ final class ReaderOtaFlasher {
         session.writePacket(new byte[]{(byte) OP_INFO}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         byte[] rsp = session.awaitNotify(OP_INFO, INFO_TIMEOUT_MS);
         if (rsp == null) {
+            AppLog.w(TAG, "OP_INFO 等待超时（4 秒无响应）");
             throw new IOException("当前阅读器固件暂不支持蓝牙直刷，请先在原厂同步模式更新一次本版本");
         }
         if (rsp.length < 10 || (rsp[1] & 0xFF) != ST_OK) {
             int st = rsp.length >= 2 ? (rsp[1] & 0xFF) : ST_FAIL;
+            AppLog.w(TAG, "OP_INFO 返回异常 len=" + rsp.length + " st=" + st);
             throw new IOException("读取阅读器状态失败：" + statusMessage(st));
         }
         int protoVer = rsp[2] & 0xFF;
@@ -235,7 +257,12 @@ final class ReaderOtaFlasher {
                 }
             }
         }
-        return new DeviceInfo(protoVer, maxSize, runningSlot, flags, battPct, elfSha, version, project);
+        DeviceInfo info = new DeviceInfo(protoVer, maxSize, runningSlot, flags, battPct, elfSha, version, project);
+        AppLog.i(TAG, String.format(Locale.US,
+                "OP_INFO protoVer=%d maxSize=%d slot=%d flags=0x%02X(chg=%s,stageOk=%s,locked=%s) batt=%d%% project=%s version=%s elf=%s",
+                protoVer, maxSize, runningSlot, flags, info.charging(), info.stageOk(), info.locked(),
+                battPct, project, version, AppLog.shortHex(elfSha, 8)));
+        return info;
     }
 
     private static int[] sendBegin(Session session, int totalLen, byte[] sha256) throws IOException {
@@ -251,10 +278,12 @@ final class ReaderOtaFlasher {
         session.writePacket(pkt, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         byte[] rsp = session.awaitNotify(OP_BEGIN, BEGIN_TIMEOUT_MS);
         if (rsp == null) {
+            AppLog.w(TAG, "OP_BEGIN 等待超时（18 秒无响应）");
             throw new IOException("启动更新超时，请保持蓝牙靠近重试");
         }
         int st = rsp.length >= 2 ? (rsp[1] & 0xFF) : ST_FAIL;
         if (st != ST_OK || rsp.length < 6) {
+            AppLog.w(TAG, "OP_BEGIN 被拒绝 st=0x" + String.format(Locale.US, "%02X", st));
             throw new IOException("设备拒绝更新：" + statusMessage(st));
         }
         int chunkMax = ((rsp[2] & 0xFF) << 8) | (rsp[3] & 0xFF);
@@ -268,6 +297,7 @@ final class ReaderOtaFlasher {
         int sent = 0;
         int acked = 0;
         int retries = 0;
+        int nextLogPct = 25;
         long lastUiMs = 0L;
         long startMs = SystemClock.elapsedRealtime();
 
@@ -280,14 +310,23 @@ final class ReaderOtaFlasher {
             int[] stAck = drainDataNotifies(session, acked);
             if (stAck[0] == ST_SEQ) {
                 retries++;
+                AppLog.w(TAG, "收到 ST_SEQ 错序重同步 sent=" + sent + " -> offset=" + stAck[1] + " (retry " + retries + ")");
                 if (retries > 24) {
                     throw new IOException("蓝牙传输连续丢包过多，请靠近设备后重试");
                 }
                 acked = stAck[1];
                 sent = stAck[1];
-                Log.w(TAG, "seq resync -> offset=" + sent + " (retry " + retries + ")");
             } else {
                 acked = stAck[1];
+            }
+
+            while (nextLogPct <= 75 && acked * 100L >= (long) total * nextLogPct) {
+                long elapsedMs = Math.max(100L, SystemClock.elapsedRealtime() - startMs);
+                float kbps = (acked / 1024f) / (elapsedMs / 1000f);
+                AppLog.i(TAG, String.format(Locale.US,
+                        "OTA 数据流进度 %d%% (%d / %d B, %.1f KB/s, retries=%d)",
+                        nextLogPct, acked, total, kbps, retries));
+                nextLogPct += 25;
             }
 
             if (acked >= total) {
@@ -319,10 +358,10 @@ final class ReaderOtaFlasher {
                 byte[] ntf = session.awaitNotify(OP_DATA, WINDOW_WAIT_TIMEOUT_MS);
                 if (ntf == null) {
                     retries++;
+                    AppLog.w(TAG, "窗口等待超时 sent=" + sent + " acked=" + acked + " -> 重发 (retry " + retries + ")");
                     if (retries > 24) {
                         throw new IOException("传输超时，未收到设备进度确认");
                     }
-                    Log.w(TAG, "window timeout at sent=" + sent + " acked=" + acked + ", resending");
                     sent = acked;
                     continue;
                 }
@@ -333,16 +372,23 @@ final class ReaderOtaFlasher {
                     }
                 } else if (parsed[0] == ST_SEQ) {
                     retries++;
+                    AppLog.w(TAG, "窗口阻塞期收到 ST_SEQ sent=" + sent + " -> offset=" + parsed[1] + " (retry " + retries + ")");
                     if (retries > 24) {
                         throw new IOException("蓝牙传输连续丢包过多，请靠近设备后重试");
                     }
                     acked = parsed[1];
                     sent = parsed[1];
                 } else {
+                    AppLog.w(TAG, "设备写入暂存区失败 st=0x" + String.format(Locale.US, "%02X", parsed[0]));
                     throw new IOException("设备写入暂存区失败：" + statusMessage(parsed[0]));
                 }
             }
         }
+        long totalMs = Math.max(100L, SystemClock.elapsedRealtime() - startMs);
+        float avgKbps = (total / 1024f) / (totalMs / 1000f);
+        AppLog.i(TAG, String.format(Locale.US,
+                "OTA 数据流发送完成 total=%d B 耗时=%.2f s 均速=%.1f KB/s retries=%d",
+                total, totalMs / 1000f, avgKbps, retries));
         listener.onStage("传输固件", String.format("%d / %d KB", (total + 1023) / 1024, (total + 1023) / 1024), 1f);
     }
 
@@ -381,12 +427,15 @@ final class ReaderOtaFlasher {
         session.writePacket(new byte[]{(byte) OP_END}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         byte[] rsp = session.awaitNotify(OP_END, END_TIMEOUT_MS);
         if (rsp == null) {
+            AppLog.w(TAG, "OP_END 等待固件校验结果超时（25 秒无响应）");
             throw new IOException("等待固件校验结果超时");
         }
         int st = rsp.length >= 2 ? (rsp[1] & 0xFF) : ST_FAIL;
         if (st != ST_OK) {
+            AppLog.w(TAG, "OP_END 固件校验未通过 st=0x" + String.format(Locale.US, "%02X", st));
             throw new IOException("固件校验未通过：" + statusMessage(st));
         }
+        AppLog.i(TAG, "OP_END 固件 SHA-256 校验通过");
     }
 
     private static String statusMessage(int st) {
@@ -432,6 +481,8 @@ final class ReaderOtaFlasher {
     private static Session openSession(Context context, BluetoothDevice device,
                                        boolean autoOnly, long primaryTimeoutMs,
                                        long fallbackTimeoutMs) throws IOException {
+        AppLog.i(TAG, "打开 OTA BLE 会话 addr=" + AppLog.maskAddress(device.getAddress())
+                + " autoOnly=" + autoOnly + " primaryTimeoutMs=" + primaryTimeoutMs);
         awaitCooldown();
         if (autoOnly) {
             return openSingle(context, device, true, primaryTimeoutMs);
@@ -444,7 +495,7 @@ final class ReaderOtaFlasher {
             if (fallbackTimeoutMs <= 0 || Thread.currentThread().isInterrupted()) {
                 throw first;
             }
-            Log.w(TAG, "直连阅读器失败，改用 autoConnect 重试: " + first.getMessage());
+            AppLog.w(TAG, "直连阅读器失败，改用 autoConnect 重试: " + first.getMessage());
             sleepInterruptedly(350L);
             awaitCooldown();
             return openSingle(context, device, true, fallbackTimeoutMs);
@@ -453,6 +504,7 @@ final class ReaderOtaFlasher {
 
     private static Session openSingle(Context context, BluetoothDevice device,
                                       boolean autoConnect, long timeoutMs) throws IOException {
+        AppLog.i(TAG, "尝试 OTA GATT 建链 autoConnect=" + autoConnect + " timeoutMs=" + timeoutMs);
         Session s = new Session();
         boolean ok = false;
         try {
@@ -460,6 +512,7 @@ final class ReaderOtaFlasher {
             ok = true;
             return s;
         } catch (RuntimeException e) {
+            AppLog.e(TAG, "OTA GATT 建链发生运行时异常", e);
             throw new IOException("蓝牙连接失败", e);
         } finally {
             if (!ok) s.close();
@@ -503,11 +556,12 @@ final class ReaderOtaFlasher {
                 try {
                     perform(Stage.MTU, IO_TIMEOUT_MS, () -> gatt.requestMtu(247));
                 } catch (IOException e) {
-                    Log.w(TAG, "requestMtu failed, using mtu=" + mtu + ": " + e.getMessage());
+                    AppLog.w(TAG, "MTU 协商降级 mtu=" + mtu + ": " + e.getMessage());
                     failure = null;
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu);
             }
         }
 
@@ -711,6 +765,7 @@ final class ReaderOtaFlasher {
             @Override
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 synchronized (Session.this) {
+                    AppLog.i(TAG, "OTA GATT 状态变化 status=" + status + " newState=" + newState + " closed=" + closed);
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                         connected = true;
                         finish(Stage.CONNECT, BluetoothGatt.GATT_SUCCESS);

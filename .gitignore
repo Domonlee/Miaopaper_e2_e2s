@@ -51,6 +51,7 @@
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/A5Flasher.java
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/A5Protocol.java
+!/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/AppLog.java
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/LockImageEditor.kt
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/MainActivity.kt
 !/app/E2SFlash/app/src/main/java/com/zxg/miaopaperflash/ReaderOtaFlasher.java
@@ -68,6 +69,8 @@
 !/app/E2SFlash/app/src/main/res/mipmap-anydpi-v26/
 !/app/E2SFlash/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
 !/app/E2SFlash/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+!/app/E2SFlash/app/src/main/res/xml/
+!/app/E2SFlash/app/src/main/res/xml/file_paths.xml
 
 # App 的签名、本地配置与构建产物
 /app/E2SFlash/keystore/

@@ -78,6 +78,8 @@ final class A5Flasher implements A5Protocol.Session {
 
     static A5Flasher open(Context context, BluetoothDevice device, Consumer<String> status,
                           boolean background) throws IOException {
+        AppLog.i(TAG, "打开 A5 会话 background=" + background
+                + " addr=" + AppLog.maskAddress(device.getAddress()));
         if (background) {
             awaitCooldown();
             return openSingle(context, device, status, true, CONNECT_TIMEOUT_MS, true);
@@ -90,7 +92,7 @@ final class A5Flasher implements A5Protocol.Session {
             throw e;
         } catch (IOException firstError) {
             if (Thread.currentThread().isInterrupted()) throw firstError;
-            Log.w(TAG, "直连 GATT 失败，回退为 autoConnect 重试: " + firstError.getMessage());
+            AppLog.w(TAG, "直连 GATT 失败，回退为 autoConnect 重试: " + firstError.getMessage());
             sleepInterruptedly(400L);
             awaitCooldown();
             // 第二段：改用 autoConnect=true，兼容刚断开尚未重启广播或用户稍后切入同步模式的场景
@@ -101,6 +103,7 @@ final class A5Flasher implements A5Protocol.Session {
     private static A5Flasher openSingle(Context context, BluetoothDevice device, Consumer<String> status,
                                         boolean autoConnect, long timeoutMs,
                                         boolean background) throws IOException {
+        AppLog.i(TAG, "尝试 GATT 建链 autoConnect=" + autoConnect + " timeoutMs=" + timeoutMs);
         A5Flasher session = new A5Flasher(device.getAddress());
         boolean opened = false;
         try {
@@ -108,6 +111,7 @@ final class A5Flasher implements A5Protocol.Session {
             opened = true;
             return session;
         } catch (RuntimeException e) {
+            AppLog.e(TAG, "A5 建链发生未预期运行时异常", e);
             throw new IOException("蓝牙连接或初始化失败", e);
         } finally {
             if (!opened) session.close();
@@ -139,6 +143,7 @@ final class A5Flasher implements A5Protocol.Session {
         openGattOnMain(context, device, autoConnect, timeoutMs, background);
         synchronized (this) {
             perform(Stage.DISCOVER, 8_000, () -> gatt.discoverServices());
+            AppLog.i(TAG, "GATT 服务发现完成");
 
             BluetoothGattService service = gatt.getService(SERVICE);
             if (service == null) throw new IOException("未找到 A5 服务");
@@ -163,6 +168,7 @@ final class A5Flasher implements A5Protocol.Session {
             perform(Stage.MTU, IO_TIMEOUT_MS, () -> gatt.requestMtu(185));
             perform(Stage.SUBSCRIBE_DATA, IO_TIMEOUT_MS, () -> enableCccd(dataCccd));
             perform(Stage.SUBSCRIBE_CONTROL, IO_TIMEOUT_MS, () -> enableCccd(controlCccd));
+            AppLog.i(TAG, "MTU 与 FF01/FF03 CCCD 订阅完成 mtu=" + mtu);
             controlDeadline = SystemClock.elapsedRealtime() + NOTICE_GRACE_MS;
             if (!typeNotice || peerSegment == 0) status.accept("等待 FF03 就绪通知（最多 3 秒）…");
             while (!typeNotice || peerSegment == 0) {
@@ -179,11 +185,12 @@ final class A5Flasher implements A5Protocol.Session {
             if (peerSegment == 0) {
                 // 原厂固件可能在订阅 CCCD 生效前就发出单次 FF03，此时按协商 MTU 作为分片继续只读查询。
                 peerSegment = mtu - 3;
+                AppLog.w(TAG, "未收到完整 FF03 就绪通知，按协商 MTU 分片继续 peerSegment=" + peerSegment + " typeNotice=" + typeNotice);
                 status.accept("未收到 FF03 就绪通知，按协商 MTU 继续（只读检查）。");
             }
             checkLive();
             ready = true;
-            Log.i(TAG, "ready: mtu=" + mtu + " segment=" + peerSegment + " ff03=" + typeNotice);
+            AppLog.i(TAG, "A5 会话就绪 mtu=" + mtu + " segment=" + peerSegment + " ff03=" + typeNotice);
         }
     }
 
@@ -280,7 +287,8 @@ final class A5Flasher implements A5Protocol.Session {
         try {
             checkLive();
             if (!ready || pending != null) throw new IOException("GATT 尚未就绪或已有操作");
-            Log.i(TAG, "FF02 send " + frame.length + " B");
+            // 数据发送不落盘以免固件分块刷屏
+            Log.d(TAG, "FF02 send " + frame.length + " B");
             int offset = 0;
             while (offset < frame.length) {
                 checkLive();
@@ -343,7 +351,7 @@ final class A5Flasher implements A5Protocol.Session {
     private void fail(IOException error) {
         if (failure == null) {
             failure = error;
-            Log.w(TAG, "session failed: " + error.getMessage());
+            AppLog.w(TAG, "A5 会话失败 pending=" + pending + " err=" + error.getMessage());
         }
         exchange.fail(failure);
         notifyAll();
@@ -387,10 +395,11 @@ final class A5Flasher implements A5Protocol.Session {
         synchronized (this) {
             if (!isCurrent(client) || value == null) return;
             if (characteristic == control) {
-                Log.i(TAG, "FF03 " + value.length + " B: " + hex(value));
+                AppLog.i(TAG, "FF03 控制通知 " + value.length + " B: " + hex(value));
                 receiveControl(value);
             } else if (characteristic == data && ready) {
-                Log.i(TAG, "FF01 " + value.length + " B: " + hex(value));
+                // 数据收包仅写 Logcat Debug，避免高频分包覆盖持久化日志
+                Log.d(TAG, "FF01 " + value.length + " B: " + hex(value));
                 exchange.onBytes(value);
             }
         }
@@ -415,6 +424,7 @@ final class A5Flasher implements A5Protocol.Session {
                     A5Flasher.this.notifyAll();
                 }
                 if (!isCurrent(client)) return;
+                AppLog.i(TAG, "GATT 连接状态变化 status=" + status + " state=" + state + " pending=" + pending);
                 if (status != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) {
                     fail(new IOException("连接断开或失败（GATT " + status + "）"));
                 } else if (state == BluetoothProfile.STATE_CONNECTED) {
@@ -472,7 +482,10 @@ final class A5Flasher implements A5Protocol.Session {
 
         @Override public void onServiceChanged(BluetoothGatt client) {
             synchronized (A5Flasher.this) {
-                if (isCurrent(client)) fail(new IOException("GATT 服务已改变；本次操作停止"));
+                if (isCurrent(client)) {
+                    AppLog.w(TAG, "收到 onServiceChanged，中止当前 A5 会话");
+                    fail(new IOException("GATT 服务已改变；本次操作停止"));
+                }
             }
         }
     };
@@ -539,5 +552,6 @@ final class A5Flasher implements A5Protocol.Session {
         synchronized (this) {
             gatt = null;
         }
+        AppLog.i(TAG, "关闭 A5 会话 needDisconnect=" + needDisconnect + " disconnectedAck=" + disconnectedAck);
     }
 }

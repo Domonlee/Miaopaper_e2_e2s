@@ -11,6 +11,8 @@ import java.util.concurrent.TimeUnit;
 
 /** A5 wire format and the two gated, transport-independent E2S operations. */
 public final class A5Protocol {
+    private static final String LOG_TAG = "A5";
+
     /** 原厂版本形如 1.3.739；自定义固件用其他版本号即可被识别为非原厂。 */
     public static boolean isStockVersion(String version) {
         return version != null && version.matches("\\d+\\.\\d+\\.\\d+");
@@ -123,6 +125,7 @@ public final class A5Protocol {
                     return request.content;
                 }
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "请求 (" + parent + "," + child + ") 失败: " + e.getMessage());
                 // A5 has no request sequence number. Do not reuse a link after a failed request.
                 fail(e);
                 throw e;
@@ -230,6 +233,7 @@ public final class A5Protocol {
 
     /** The only state-changing request is one empty (1,19), gated by test-firmware identity and route 1. */
     public static Result run(Operation operation, Connector connector, CommitCheck commitCheck) {
+        AppLog.i(LOG_TAG, "执行 A5 操作 operation=" + operation);
         try (Session session = connector.open(false)) {
             String version = inspect(session);
             if (operation == Operation.CHECK_TEST) {
@@ -239,6 +243,7 @@ public final class A5Protocol {
                         isStockVersion(version));
             }
             if (isStockVersion(version)) {
+                AppLog.i(LOG_TAG, "已是原厂版本，无需切换: " + version);
                 return new Result(Outcome.ALREADY_STOCK, "原厂 " + version, true);
             }
 
@@ -247,9 +252,11 @@ public final class A5Protocol {
             try {
                 route = query(exchange, ROUTE);
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "查询路由 (1,240) 失败: " + e.getMessage());
                 return new Result(Outcome.RESTORE_BLOCKED, "固件不支持切回原厂");
             }
             if (route.length != 1) throw new IOException("路由长度错误");
+            AppLog.i(LOG_TAG, "路由状态 route=" + (route[0] & 0xFF));
             if (route[0] != 1) {
                 return new Result(Outcome.RESTORE_BLOCKED, "设备未确认可切换");
             }
@@ -260,10 +267,13 @@ public final class A5Protocol {
                 selection = reply(exchange.request(SYSTEM, SELECT, EMPTY, 10_000));
                 if (selection.data.length != 0) throw new IOException("选择应答应为空");
             } catch (NotSentException e) {
+                AppLog.w(LOG_TAG, "切换原厂指令 (1,19) 未发出: " + e.getMessage());
                 return new Result(Outcome.FAILED, "未发出切换指令");
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "切换原厂指令 (1,19) 应答异常: " + e.getMessage());
                 return new Result(Outcome.COMMIT_UNKNOWN, "切换结果未知");
             }
+            AppLog.i(LOG_TAG, "切换原厂应答 status=" + selection.status);
             if (selection.status == 2) {
                 return new Result(Outcome.REFUSED, "设备拒绝切换");
             }
@@ -273,6 +283,7 @@ public final class A5Protocol {
                 return new Result(Outcome.COMMIT_UNKNOWN, detail);
             }
         } catch (IOException e) {
+            AppLog.w(LOG_TAG, "RESTORE 阶段异常: " + e.getMessage());
             return new Result(Outcome.FAILED, e.getMessage());
         }
 
@@ -281,15 +292,18 @@ public final class A5Protocol {
         for (int i = 0; i < 2 && !Thread.currentThread().isInterrupted(); i++) {
             try (Session session = connector.open(true)) {
                 String version = inspect(session);
+                AppLog.i(LOG_TAG, "切换后验证重连第 " + (i + 1) + " 次读到版本=" + version);
                 if (isStockVersion(version)) {
                     return new Result(Outcome.STOCK_BOOTED,
                             "已恢复原厂 " + version, true);
                 }
                 detail = "重连读到 " + version;
             } catch (IdentityException e) {
+                AppLog.w(LOG_TAG, "切换后验证设备型号不符: " + e.getMessage());
                 detail = e.getMessage();
                 break;
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "切换后验证重连第 " + (i + 1) + " 次失败: " + e.getMessage());
                 detail = e.getMessage();
             }
         }
@@ -309,13 +323,18 @@ public final class A5Protocol {
                                   Runnable beforeTrigger, Progress progress) {
         if (image == null || image.length < 0x1000 || image.length > MAX_IMAGE
                 || (image[0] & 0xff) != 0xe9 || !sha256Hex(image).equalsIgnoreCase(expectedSha256)) {
+            AppLog.w(LOG_TAG, "镜像校验失败，中止刷入");
             return new Result(Outcome.FLASH_BLOCKED, "镜像校验失败");
         }
+        AppLog.i(LOG_TAG, "开始 A5 原厂刷入 imageBytes=" + image.length
+                + " sha256=" + (expectedSha256 != null && expectedSha256.length() >= 16
+                ? expectedSha256.substring(0, 16) : expectedSha256));
         String endNote = "";
         String stockVersion;
         try (Session session = connector.open(false)) {
             String version = inspect(session);
             if (!isStockVersion(version)) {
+                AppLog.w(LOG_TAG, "非原厂版本不允许 A5 刷入: " + version);
                 return new Result(Outcome.FLASH_BLOCKED,
                         "当前 " + version + "，仅原厂固件可刷入");
             }
@@ -324,19 +343,23 @@ public final class A5Protocol {
             int rawBattery = intValue(query(exchange, 11));
             int battery = rawBattery / 10;
             if (rawBattery < 0 || battery < 20) {
+                AppLog.w(LOG_TAG, "电量过低 rawBattery=" + rawBattery + " battery=" + battery + "%");
                 return new Result(Outcome.FLASH_BLOCKED,
                         "电量 " + battery + "%，需 ≥20%");
             }
             int maxLen = intValue(query(exchange, 20));
             if (maxLen < 200 || maxLen > 5000) {
+                AppLog.w(LOG_TAG, "设备 maxLen 无效: " + maxLen);
                 return new Result(Outcome.FLASH_BLOCKED, "设备参数不可用");
             }
             int chunk = Math.min(maxLen - 18, 4096);
             if (chunk < 256) {
+                AppLog.w(LOG_TAG, "计算 chunk 过小: " + chunk);
                 return new Result(Outcome.FLASH_BLOCKED, "设备块长不可用");
             }
             int maxCache = intValue(query(exchange, 32));
             if (maxCache < 1) {
+                AppLog.w(LOG_TAG, "设备 maxCache 无效: " + maxCache);
                 return new Result(Outcome.FLASH_BLOCKED, "设备缓存不可用");
             }
 
@@ -345,15 +368,22 @@ public final class A5Protocol {
             try {
                 ack = reply(exchange.request(2, 1, start, 15_000));
             } catch (NotSentException e) {
+                AppLog.w(LOG_TAG, "起始指令 (2,1) 未发出: " + e.getMessage());
                 return new Result(Outcome.FLASH_FAILED, "起始指令未发出");
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "起始指令 (2,1) 无应答: " + e.getMessage());
                 return new Result(Outcome.FLASH_FAILED, "起始无应答");
             }
             if (ack.status != 1) {
+                AppLog.w(LOG_TAG, "设备拒绝 (2,1) 起始写入 status=" + ack.status);
                 return new Result(Outcome.FLASH_REFUSED, "设备拒绝写入");
             }
 
             int total = (image.length + chunk - 1) / chunk;
+            AppLog.i(LOG_TAG, "A5 设备参数确认 stock=" + stockVersion + " batt=" + battery + "% (raw=" + rawBattery
+                    + ") maxLen=" + maxLen + " chunk=" + chunk + " maxCache=" + maxCache + " totalChunks=" + total);
+
+            long xferStartNs = System.nanoTime();
             int index = 1, resumes = 0;
             while (index <= total) {
                 int offset = (index - 1) * chunk;
@@ -363,20 +393,33 @@ public final class A5Protocol {
                 try {
                     ack = reply(exchange.request(2, 3, content, 20_000));
                 } catch (NotSentException e) {
+                    AppLog.w(LOG_TAG, "分块 " + index + "/" + total + " 未发出: " + e.getMessage());
                     return new Result(Outcome.FLASH_FAILED, "块 " + index + "/" + total + " 未发出");
                 } catch (IOException e) {
+                    AppLog.w(LOG_TAG, "分块 " + index + "/" + total + " 无应答: " + e.getMessage());
                     return new Result(Outcome.FLASH_FAILED, "块 " + index + "/" + total + " 无应答");
                 }
                 if (ack.status == 1) {
+                    int done = index;
                     index++;
-                    if (progress != null) progress.onChunk(index - 1, total);
+                    if (done == 1 || done % 40 == 0 || done == total) {
+                        double secs = Math.max(0.05, (System.nanoTime() - xferStartNs) / 1e9);
+                        double kbps = (Math.min((long) done * chunk, image.length) / 1024.0) / secs;
+                        AppLog.i(LOG_TAG, String.format(java.util.Locale.US,
+                                "分块写入进度 %d/%d (%.1f KB/s)", done, total, kbps));
+                    }
+                    if (progress != null) progress.onChunk(done, total);
                     continue;
                 }
                 int resume = ack.data.length >= 4 ? (int) le32(ack.data, 0) : -1;
                 if (resume >= 1 && resume <= total && ++resumes <= 8) {
+                    AppLog.w(LOG_TAG, "分块 " + index + "/" + total + " 状态=" + ack.status
+                            + "，回退续传 -> " + resume + " (第 " + resumes + " 次)");
                     index = resume;
                     continue;
                 }
+                AppLog.w(LOG_TAG, "分块 " + index + "/" + total + " 被拒 status=" + ack.status
+                        + " resume=" + resume + " resumes=" + resumes);
                 return new Result(Outcome.FLASH_FAILED,
                         "块 " + index + "/" + total + " 被拒");
             }
@@ -387,20 +430,24 @@ public final class A5Protocol {
             // missing reply as "unconfirmed", not as failure, and fall through to the OTA trigger.
             try {
                 ack = reply(exchange.request(2, 2, EMPTY, 20_000));
+                AppLog.i(LOG_TAG, "结束指令 (2,2) 应答 status=" + ack.status);
                 if (ack.status != 1) {
                     endNote = "结束状态 " + ack.status + "；";
                 }
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "结束指令 (2,2) 应答丢失，继续走重启触发流程: " + e.getMessage());
                 endNote = "结束应答丢失；";
             }
 
         } catch (IOException e) {
+            AppLog.w(LOG_TAG, "A5 上传会话异常: " + e.getMessage());
             return new Result(Outcome.FLASH_FAILED, e.getMessage());
         }
 
         try {
             beforeTrigger.run();
         } catch (RuntimeException e) {
+            AppLog.e(LOG_TAG, "beforeTrigger 回调异常", e);
             return new Result(Outcome.FLASH_FAILED, "未记录状态，未触发");
         }
         // A5 has no request id, so a timed-out (2,2) poisons the upload Exchange by design.
@@ -412,14 +459,17 @@ public final class A5Protocol {
         for (int attempt = 1; attempt <= 3; attempt++) {
             try (Session triggerSession = connector.open(false)) {
                 handshake(triggerSession.exchange());
-                triggerSession.exchange().request(1, 19, EMPTY, 8_000);
+                Reply trRsp = reply(triggerSession.exchange().request(1, 19, EMPTY, 8_000));
+                AppLog.i(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次收到应答 status=" + trRsp.status);
                 triggerSent = true;
                 triggerError = null;
                 break;
             } catch (NotSentException e) {
+                AppLog.w(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次未发出: " + e.getMessage());
                 triggerError = e;
                 break;
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次异常(可能队满丢包或已重启): " + e.getMessage());
                 triggerError = e;
                 if (attempt < 3) {
                     try {
@@ -439,12 +489,14 @@ public final class A5Protocol {
         for (int i = 0; i < 3 && !Thread.currentThread().isInterrupted(); i++) {
             try (Session session = connector.open(true)) {
                 String version = inspect(session);
+                AppLog.i(LOG_TAG, "刷入后验证重连第 " + (i + 1) + " 次读到版本=" + version + " (原厂=" + stockVersion + ")");
                 if (!stockVersion.equals(version)) {
                     return new Result(Outcome.FLASHED_BOOTED, "已启动 " + version);
                 }
                 detail = "仍是原厂 " + version;
                 break;
             } catch (IOException e) {
+                AppLog.w(LOG_TAG, "刷入后验证重连第 " + (i + 1) + " 次失败: " + e.getMessage());
                 detail = e.getMessage();
             }
             try {
@@ -501,11 +553,17 @@ public final class A5Protocol {
     private static String inspect(Session session) throws IOException {
         Exchange exchange = session.exchange();
         handshake(exchange);
-        text(query(exchange, SERIAL), "序列号"); // 只要求非空；不绑定某一台设备
-        if (!isSupportedModel(query(exchange, MODEL))) {
+        String sn = text(query(exchange, SERIAL), "序列号"); // 只要求非空；不绑定某一台设备，不记明文 SN
+        byte[] model = query(exchange, MODEL);
+        if (!isSupportedModel(model)) {
+            AppLog.w(LOG_TAG, "不支持的设备型号 raw=" + AppLog.shortHex(model, 32));
             throw new IdentityException("不支持的设备型号（仅支持 E2 / E2S）");
         }
-        return text(query(exchange, VERSION), "版本");
+        String version = text(query(exchange, VERSION), "版本");
+        AppLog.i(LOG_TAG, "A5 握手并读取设备信息成功 snLen=" + sn.length()
+                + " modelBytes=" + model.length + " version=" + version
+                + " isStock=" + isStockVersion(version));
+        return version;
     }
 
     /** 检查 (1,8) 返回的设备型号是否为 Paperang E2 或 E2S。 */

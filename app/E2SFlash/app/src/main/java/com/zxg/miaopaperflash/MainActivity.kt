@@ -9,6 +9,8 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -20,6 +22,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -94,11 +98,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -187,10 +196,14 @@ class MainActivity : ComponentActivity() {
 
     private val main = Handler(Looper.getMainLooper())
     private val working = AtomicBoolean()
+    private val exportingLog = AtomicBoolean()
     private var worker: Thread? = null
     private var pendingAction: (() -> Unit)? = null
     private var scanner: BluetoothLeScanner? = null
     private var scanTimeout: Runnable? = null
+    private var pendingExportLogFile: File? = null
+    private val loggedScanAddrs = HashSet<String>()
+    @Volatile private var lastLoggedStageTitle: String? = null
 
     private val pickFirmware = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) loadFirmware(uri)
@@ -212,6 +225,13 @@ class MainActivity : ComponentActivity() {
         if (uri != null) loadLockImage(uri)
     }
 
+    private val saveLogDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val src = pendingExportLogFile
+        pendingExportLogFile = null
+        if (uri == null || src == null || !src.exists()) return@registerForActivityResult
+        saveLogFileToUri(src, uri)
+    }
+
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -220,7 +240,14 @@ class MainActivity : ComponentActivity() {
             if (name !in SUPPORTED_BLE_NAMES && model != DeviceModel.READER) return
             val entry = ScanEntry(result.device, name, model, result.rssi)
             main.post {
-                val merged = (devices.value.filterNot { it.device.address == entry.device.address } + entry)
+                val addr = entry.device.address
+                if (loggedScanAddrs.add(addr)) {
+                    AppLog.i(
+                        "SCAN",
+                        "发现设备 name=$name model=$model rssi=${result.rssi} addr=${AppLog.maskAddress(addr)}",
+                    )
+                }
+                val merged = (devices.value.filterNot { it.device.address == addr } + entry)
                     .sortedByDescending { it.rssi }
                 devices.value = merged
             }
@@ -228,6 +255,7 @@ class MainActivity : ComponentActivity() {
 
         override fun onScanFailed(errorCode: Int) {
             main.post {
+                AppLog.e("SCAN", "扫描失败 errorCode=$errorCode")
                 stopScan()
                 scanned.value = true
                 state.value = UiState(title = "扫描失败", detail = "错误码 $errorCode", tone = Tone.ERROR)
@@ -237,8 +265,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(applicationContext)
         enableEdgeToEdge()
         val versionLabel = readAppVersion()
+        AppLog.i(
+            "APP",
+            "onCreate version=$versionLabel (${readAppVersionCode()}) sdk=${Build.VERSION.SDK_INT} model=${Build.MANUFACTURER} ${Build.MODEL}",
+        )
         setContent {
             E2sTheme {
                 val editor = lockEditor.value
@@ -273,6 +306,7 @@ class MainActivity : ComponentActivity() {
                         book = bookDraft.value,
                         bookTitle = bookTitle.value,
                         lockDraft = lockDraft.value,
+                        onExportLog = { exportAndShareLogs(versionLabel) },
                         onSelectTab = { next ->
                             if (!state.value.busy && currentTab.value != next) {
                                 stopScan()
@@ -289,6 +323,10 @@ class MainActivity : ComponentActivity() {
                             scanned.value = true
                             target.value = SelectedDevice(entry.device, entry.name, entry.model)
                             state.value = UiState()
+                            AppLog.i(
+                                "APP",
+                                "选中设备 name=${entry.name} model=${entry.model} rssi=${entry.rssi} addr=${AppLog.maskAddress(entry.device.address)}",
+                            )
                         },
                         onChangeDevice = {
                             target.value = null
@@ -311,7 +349,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onSendLockImage = { startSendLockImage() },
-                        onCancel = { worker?.interrupt() },
+                        onCancel = {
+                            AppLog.w("APP", "用户点击取消当前任务")
+                            worker?.interrupt()
+                        },
                         onDismissStatus = {
                             if (!state.value.busy) state.value = UiState()
                         },
@@ -341,9 +382,23 @@ class MainActivity : ComponentActivity() {
         return try {
             @Suppress("DEPRECATION")
             val v = packageManager.getPackageInfo(packageName, 0).versionName
-            if (v.isNullOrBlank()) "v1.2" else "v$v"
+            if (v.isNullOrBlank()) "v1.3" else "v$v"
         } catch (_: RuntimeException) {
-            "v1.2"
+            "v1.3"
+        }
+    }
+
+    private fun readAppVersionCode(): Long {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } catch (_: RuntimeException) {
+            -1L
         }
     }
 
@@ -372,6 +427,7 @@ class MainActivity : ComponentActivity() {
             action()
             return
         }
+        AppLog.i("PERM", "缺少权限，发起授权请求: ${permissions().joinToString()}")
         pendingAction = action
         requestPermissions(permissions(), PERM_REQ)
     }
@@ -383,9 +439,15 @@ class MainActivity : ComponentActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != PERM_REQ) return
+        val detail = permissions.indices.joinToString { i ->
+            val granted = i < grantResults.size && grantResults[i] == PackageManager.PERMISSION_GRANTED
+            "${permissions[i]}=$granted"
+        }
+        val allGranted = hasPermissions()
+        AppLog.i("PERM", "权限回调 allGranted=$allGranted [$detail]")
         val action = pendingAction
         pendingAction = null
-        if (action != null && hasPermissions()) {
+        if (action != null && allGranted) {
             action()
         } else {
             state.value = UiState(title = "需要蓝牙权限", detail = "请在系统设置中允许", tone = Tone.ERROR)
@@ -396,10 +458,12 @@ class MainActivity : ComponentActivity() {
     private fun startScan() = withPermissions {
         val adapter = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
         if (adapter == null || !adapter.isEnabled) {
+            AppLog.w("SCAN", "无法开始扫描: 蓝牙适配器为空或未开启")
             state.value = UiState(title = "请开启蓝牙", tone = Tone.ERROR)
             return@withPermissions
         }
         if (Build.VERSION.SDK_INT < 31 && !locationEnabled()) {
+            AppLog.w("SCAN", "无法开始扫描: Android < 12 定位服务未开启")
             state.value = UiState(
                 title = "请开启定位服务",
                 detail = "Android 11 及以下扫描 BLE 需要定位",
@@ -409,15 +473,18 @@ class MainActivity : ComponentActivity() {
         }
         val le = adapter.bluetoothLeScanner
         if (le == null) {
+            AppLog.w("SCAN", "无法开始扫描: bluetoothLeScanner 为 null")
             state.value = UiState(title = "蓝牙扫描不可用", tone = Tone.ERROR)
             return@withPermissions
         }
         stopScan()
+        loggedScanAddrs.clear()
         devices.value = emptyList()
         scanned.value = false
         scanning.value = true
         state.value = UiState()
         scanner = le
+        AppLog.i("SCAN", "开始 BLE 扫描 sdk=${Build.VERSION.SDK_INT} location=${locationEnabled()}")
         try {
             le.startScan(
                 emptyList(),
@@ -425,6 +492,7 @@ class MainActivity : ComponentActivity() {
                 scanCallback,
             )
         } catch (e: RuntimeException) {
+            AppLog.e("SCAN", "调用 startScan 抛出异常", e)
             stopScan()
             state.value = UiState(title = "扫描失败", detail = e.message ?: "", tone = Tone.ERROR)
             return@withPermissions
@@ -435,8 +503,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun finishScan() {
+        val wasScanning = scanning.value
         stopScan()
         scanned.value = true
+        if (wasScanning) {
+            AppLog.i("SCAN", "扫描结束 共发现 ${devices.value.size} 台设备")
+        }
         if (target.value != null || state.value.busy) return
         state.value = UiState()
     }
@@ -476,8 +548,16 @@ class MainActivity : ComponentActivity() {
         val selected = target.value ?: throw IOException("未选择设备")
         val fw = firmware.value ?: throw IOException("未选择固件")
 
+        AppLog.i(
+            "FLASH",
+            "开始刷机 target=${selected.name}(${selected.model}) addr=${AppLog.maskAddress(selected.device.address)} " +
+                "fw=${fw.fileName} size=${fw.bytes.size} project=${fw.projectName} version=${fw.version} sha256=${fw.sha256.take(16)}",
+        )
+
         if (selected.model == DeviceModel.READER) {
+            AppLog.i("FLASH", "走阅读器 BLE 原地 OTA 分支")
             if (fw.projectName != "miaopaper_e2_e2s") {
+                AppLog.w("FLASH", "固件 projectName 不匹配: ${fw.projectName}")
                 return UiState(
                     title = "固件不匹配",
                     detail = "仅支持 miaopaper_e2_e2s 固件",
@@ -492,6 +572,7 @@ class MainActivity : ComponentActivity() {
             ) { title, detail, progress ->
                 stage(title = title, detail = detail, progress = progress)
             }
+            AppLog.i("FLASH", "阅读器 OTA 完成 verified=${res.verified} title=${res.title} detail=${res.detail}")
             return if (res.verified) {
                 UiState(title = res.title, detail = res.detail, tone = Tone.SUCCESS)
             } else {
@@ -499,12 +580,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        AppLog.i("FLASH", "走 A5 原厂协议分支 restore -> runFlash")
         stage("检查设备…")
         val restore = A5Protocol.run(
             A5Protocol.Operation.RESTORE,
             SessionConnector(selected),
             A5Protocol.CommitCheck { },
         )
+        AppLog.i("FLASH", "RESTORE 结果 outcome=${restore.outcome} detail=${restore.detail}")
         when (restore.outcome) {
             A5Protocol.Outcome.ALREADY_STOCK -> stage("已是原厂固件", "开始写入")
             A5Protocol.Outcome.STOCK_BOOTED -> stage("已切回原厂", "开始写入")
@@ -526,6 +609,7 @@ class MainActivity : ComponentActivity() {
                 )
             },
         )
+        AppLog.i("FLASH", "runFlash 结果 outcome=${result.outcome} detail=${result.detail}")
         return when (result.outcome) {
             A5Protocol.Outcome.FLASHED_BOOTED ->
                 UiState(title = result.detail, tone = Tone.SUCCESS)
@@ -552,6 +636,10 @@ class MainActivity : ComponentActivity() {
         if (!working.compareAndSet(false, true)) return@withPermissions
         val chosenTitle = bookTitle.value.trim().ifEmpty { book.defaultTitle }
         val titleBytes = TransferMedia.encodeBookTitle(chosenTitle)
+        AppLog.i(
+            "BOOK",
+            "准备发送电子书 target=${dev.name} addr=${AppLog.maskAddress(dev.device.address)} titleBytes=${titleBytes.size} size=${book.bytes.size} enc=${book.enc}",
+        )
         launch("E2-BOOK") {
             ReaderTransfer.uploadBook(
                 applicationContext,
@@ -584,6 +672,10 @@ class MainActivity : ComponentActivity() {
         }
         if (!working.compareAndSet(false, true)) return@withPermissions
         val payload = draft.rendered.payload
+        AppLog.i(
+            "LOCK",
+            "准备发送锁屏图 target=${dev.name} addr=${AppLog.maskAddress(dev.device.address)} payload=${payload.size} B",
+        )
         launch("E2-LOCK") {
             ReaderTransfer.uploadLockImage(
                 applicationContext,
@@ -651,19 +743,27 @@ class MainActivity : ComponentActivity() {
             val name = displayName(uri, "firmware.bin")
             val bytes = readUriBytes(uri, MAX_IMAGE + 1)
             if (bytes.size > MAX_IMAGE) {
+                AppLog.w("FW", "固件体积超限 file=$name size=${bytes.size}")
                 return@launch UiState(title = "固件过大", detail = "不能超过 1.93 MB", tone = Tone.ERROR)
             }
             if (bytes.size < 0x1000 || (bytes[0].toInt() and 0xFF) != 0xE9) {
+                val head = if (bytes.isNotEmpty()) String.format(Locale.US, "0x%02X", bytes[0].toInt() and 0xFF) else "empty"
+                AppLog.w("FW", "固件魔数或大小无效 file=$name size=${bytes.size} magic=$head")
                 return@launch UiState(title = "固件无效", detail = "需 ESP32 app .bin", tone = Tone.ERROR)
             }
             val desc = parseEspAppDesc(bytes)
+            val sha = sha256Hex(bytes)
             val loaded = FirmwareInfo(
                 fileName = name,
                 bytes = bytes,
-                sha256 = sha256Hex(bytes),
+                sha256 = sha,
                 projectName = desc.first,
                 version = desc.second,
                 appElfSha256 = desc.third,
+            )
+            AppLog.i(
+                "FW",
+                "加载固件成功 file=$name size=${bytes.size} B project=${desc.first} version=${desc.second} sha256=${sha.take(16)} elfSha=${AppLog.shortHex(desc.third, 8)}",
             )
             main.post { firmware.value = loaded }
             UiState()
@@ -677,6 +777,10 @@ class MainActivity : ComponentActivity() {
             val name = displayName(uri, "book.txt")
             val raw = readUriBytes(uri, TransferMedia.MAX_BOOK_BYTES * 2)
             val prepared = TransferMedia.prepareTxtBook(name, raw)
+            AppLog.i(
+                "BOOK",
+                "加载电子书成功 file=$name srcEnc=${prepared.sourceEncoding} raw=${raw.size} B out=${prepared.bytes.size} B enc=${prepared.enc}",
+            )
             main.post {
                 bookDraft.value = prepared
                 bookTitle.value = prepared.defaultTitle
@@ -691,6 +795,7 @@ class MainActivity : ComponentActivity() {
             stage("读取图片…")
             val name = displayName(uri, "lock.png")
             val bmp = TransferMedia.loadBitmap(contentResolver, uri)
+            AppLog.i("LOCK", "加载锁屏图成功 file=$name size=${bmp.width}x${bmp.height}")
             main.post {
                 lockEditor.value = LockEditorSession(
                     fileName = name,
@@ -731,14 +836,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launch(name: String, job: () -> UiState) {
+        lastLoggedStageTitle = null
+        AppLog.i("APP", "任务启动: $name")
         val thread = Thread({
             val result = try {
                 job()
             } catch (e: IOException) {
+                AppLog.e("APP", "任务失败(I/O): $name - ${e.message}", e)
                 UiState(title = "失败", detail = e.message ?: "I/O 错误", tone = Tone.ERROR)
             } catch (e: RuntimeException) {
+                AppLog.e("APP", "任务失败(Runtime): $name - ${e.message}", e)
                 UiState(title = "失败", detail = e.message ?: "未知错误", tone = Tone.ERROR)
             }
+            AppLog.i("APP", "任务结束: $name tone=${result.tone} title=${result.title} detail=${result.detail}")
             working.set(false)
             main.post {
                 if (isDestroyed) return@post
@@ -751,6 +861,196 @@ class MainActivity : ComponentActivity() {
         setBusy(true)
         state.value = UiState(busy = true, title = "准备…", detail = "")
         thread.start()
+    }
+
+    /** 构造随日志一同导出的当前设备、权限、蓝牙与选中固件环境摘要。 */
+    @SuppressLint("MissingPermission")
+    private fun buildDiagnosticHeader(versionLabel: String): String {
+        val sb = StringBuilder(1024)
+        val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
+        sb.append("=== E2/E2S 工具箱 诊断摘要 ===\n")
+        sb.append("导出时间: ").append(nowStr).append(" (").append(TimeZone.getDefault().id).append(")\n")
+        sb.append("App 版本: ").append(versionLabel).append(" (code=").append(readAppVersionCode())
+            .append(", pkg=").append(packageName).append(")\n")
+        sb.append("手机设备: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+            .append(", Android ").append(Build.VERSION.RELEASE)
+            .append(" (API ").append(Build.VERSION.SDK_INT).append(")")
+            .append(", ABI=").append(Build.SUPPORTED_ABIS.joinToString()).append('\n')
+
+        val btState = try {
+            val adapter = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            when {
+                adapter == null -> "无蓝牙适配器"
+                adapter.isEnabled -> "已开启"
+                else -> "未开启"
+            }
+        } catch (_: SecurityException) {
+            "权限受限无法读取"
+        }
+        val permSummary = permissions().joinToString { p ->
+            val shortName = p.substringAfterLast('.')
+            val granted = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+            "$shortName=$granted"
+        }
+        sb.append("蓝牙状态: ").append(btState)
+            .append(", 定位服务: ").append(if (locationEnabled()) "开启" else "关闭").append('\n')
+        sb.append("权限状态: ").append(permSummary).append('\n')
+
+        val ui = state.value
+        sb.append("当前界面: tab=").append(currentTab.value.name)
+            .append(", busy=").append(ui.busy)
+            .append(", tone=").append(ui.tone.name)
+            .append(", title=").append(ui.title)
+        if (ui.detail.isNotEmpty()) sb.append(", detail=").append(ui.detail)
+        if (ui.progress != null) sb.append(", progress=").append((ui.progress * 100f).roundToInt()).append('%')
+        sb.append('\n')
+
+        val sel = target.value
+        if (sel != null) {
+            sb.append("选中设备: ").append(sel.name)
+                .append(" (model=").append(sel.model.name)
+                .append(", addr=").append(AppLog.maskAddress(sel.device.address)).append(")\n")
+        } else {
+            sb.append("选中设备: 无\n")
+        }
+
+        val scanList = devices.value
+        if (scanList.isNotEmpty()) {
+            val preview = scanList.take(8).joinToString("; ") { d ->
+                "${d.name}(${d.model.name}, rssi=${d.rssi}, ${AppLog.maskAddress(d.device.address)})"
+            }
+            sb.append("最近扫描(${scanList.size}): ").append(preview).append('\n')
+        }
+
+        val fw = firmware.value
+        if (fw != null) {
+            sb.append("当前固件: ").append(fw.fileName)
+                .append(" (size=").append(fw.bytes.size).append(" B")
+                .append(", project=").append(fw.projectName ?: "未知")
+                .append(", version=").append(fw.version ?: "未知")
+                .append(", sha256=").append(fw.sha256).append(")\n")
+        } else {
+            sb.append("当前固件: 未选择\n")
+        }
+
+        val bk = bookDraft.value
+        if (bk != null) {
+            sb.append("当前电子书: ").append(bk.fileName)
+                .append(" (srcEnc=").append(bk.sourceEncoding)
+                .append(", out=").append(bk.bytes.size).append(" B)\n")
+        }
+        return sb.toString()
+    }
+
+    /** 导出持久化与实时诊断日志并调用系统分享面板（无分享应用时自动回退本地保存）。 */
+    private fun exportAndShareLogs(versionLabel: String) {
+        if (!exportingLog.compareAndSet(false, true)) return
+        val header = buildDiagnosticHeader(versionLabel)
+        Thread({
+            try {
+                val file = AppLog.exportToShareFile(applicationContext, header)
+                main.post {
+                    exportingLog.set(false)
+                    if (isDestroyed) return@post
+                    shareExportedLogFile(file)
+                }
+            } catch (e: IOException) {
+                AppLog.e("APP", "生成导出日志文件失败", e)
+                main.post {
+                    exportingLog.set(false)
+                    if (!isDestroyed) {
+                        Toast.makeText(this, "导出日志失败: ${e.message ?: "I/O 错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: RuntimeException) {
+                AppLog.e("APP", "导出日志发生异常", e)
+                main.post {
+                    exportingLog.set(false)
+                    if (!isDestroyed) {
+                        Toast.makeText(this, "导出日志失败: ${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }, "E2-LOG-EXPORT").start()
+    }
+
+    private fun shareExportedLogFile(file: File) {
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: RuntimeException) {
+            AppLog.e("APP", "FileProvider 获取 URI 失败", e)
+            Toast.makeText(this, "导出日志失败: 无法生成共享链接", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val subject = "E2/E2S 工具箱诊断日志 (${file.name})"
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, subject)
+            clipData = ClipData.newRawUri(file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(sendIntent, "分享诊断日志").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            AppLog.i("APP", "导出诊断日志并拉起分享: ${file.name} (${file.length()} B)")
+            startActivity(chooser)
+        } catch (e: ActivityNotFoundException) {
+            AppLog.w("APP", "未找到可用分享应用，回退至本地保存", e)
+            fallbackSaveLogFile(file)
+        } catch (e: RuntimeException) {
+            AppLog.w("APP", "拉起系统分享失败，回退至本地保存", e)
+            fallbackSaveLogFile(file)
+        }
+    }
+
+    private fun fallbackSaveLogFile(file: File) {
+        pendingExportLogFile = file
+        try {
+            saveLogDocument.launch(file.name)
+        } catch (e: RuntimeException) {
+            pendingExportLogFile = null
+            AppLog.e("APP", "无法打开文档保存界面", e)
+            Toast.makeText(this, "未找到可用的分享或文件保存应用", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun saveLogFileToUri(src: File, dst: Uri) {
+        Thread({
+            try {
+                contentResolver.openOutputStream(dst)?.use { out ->
+                    FileInputStream(src).use { input ->
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) out.write(buf, 0, n)
+                        }
+                    }
+                    out.flush()
+                } ?: throw IOException("无法打开目标文件写入流")
+                AppLog.i("APP", "日志已保存到本地文档: ${src.name}")
+                main.post {
+                    if (!isDestroyed) Toast.makeText(this, "日志已保存", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: IOException) {
+                AppLog.e("APP", "保存日志到本地文档失败", e)
+                main.post {
+                    if (!isDestroyed) {
+                        Toast.makeText(this, "保存日志失败: ${e.message ?: "I/O 错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: RuntimeException) {
+                AppLog.e("APP", "保存日志发生异常", e)
+                main.post {
+                    if (!isDestroyed) {
+                        Toast.makeText(this, "保存日志失败: ${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }, "E2-LOG-SAVE").start()
     }
 
     /** 解析 ESP-IDF 镜像头部偏移 32 字节处的 esp_app_desc_t 描述信息（含 32 B app_elf_sha256）。 */
@@ -790,7 +1090,16 @@ class MainActivity : ComponentActivity() {
         return out.toString()
     }
 
+    @Synchronized
+    private fun logStageTransition(title: String, detail: String) {
+        if (title != lastLoggedStageTitle) {
+            lastLoggedStageTitle = title
+            AppLog.i("STAGE", if (detail.isNotEmpty()) "$title ($detail)" else title)
+        }
+    }
+
     private fun stage(title: String, detail: String = "", progress: Float? = null) {
+        logStageTransition(title, detail)
         main.post {
             if (isDestroyed) return@post
             state.value = UiState(busy = true, title = title, detail = detail, progress = progress)
@@ -815,16 +1124,27 @@ class MainActivity : ComponentActivity() {
     private inner class SessionConnector(private val selected: SelectedDevice) : A5Protocol.Connector {
         override fun open(verification: Boolean): A5Protocol.Session {
             if (Thread.currentThread().isInterrupted) throw InterruptedIOException("已取消")
+            AppLog.i(
+                "E2S",
+                "请求打开 A5 会话 verification=$verification addr=${AppLog.maskAddress(selected.device.address)}",
+            )
             if (verification) {
                 stage("等待重启…")
             } else {
                 stage("连接设备…")
             }
             return try {
-                A5Flasher.open(applicationContext, selected.device, { }, verification)
-            } catch (_: SecurityException) {
+                A5Flasher.open(
+                    applicationContext,
+                    selected.device,
+                    { msg -> AppLog.i("E2S", msg) },
+                    verification,
+                )
+            } catch (e: SecurityException) {
+                AppLog.e("E2S", "打开 A5 会话缺少权限", e)
                 throw IOException("缺少蓝牙权限")
-            } catch (_: RuntimeException) {
+            } catch (e: RuntimeException) {
+                AppLog.e("E2S", "打开 A5 会话异常", e)
                 throw IOException("蓝牙连接失败")
             }
         }
@@ -941,6 +1261,7 @@ private fun ToolboxScreen(
     book: PreparedBook?,
     bookTitle: String,
     lockDraft: LockImageDraft?,
+    onExportLog: () -> Unit,
     onSelectTab: (AppTab) -> Unit,
     onScan: () -> Unit,
     onStopScan: () -> Unit,
@@ -959,7 +1280,7 @@ private fun ToolboxScreen(
 ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { AppTopBar(versionLabel = versionLabel) },
+        topBar = { AppTopBar(versionLabel = versionLabel, onExportLog = onExportLog) },
         bottomBar = {
             BottomTabBar(
                 current = tab,
@@ -1052,7 +1373,7 @@ private fun ToolboxScreen(
 }
 
 @Composable
-private fun AppTopBar(versionLabel: String) {
+private fun AppTopBar(versionLabel: String, onExportLog: () -> Unit) {
     val ext = LocalExtendedColors.current
     Surface(color = MaterialTheme.colorScheme.surface) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -1068,20 +1389,54 @@ private fun AppTopBar(versionLabel: String) {
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = versionLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Text(
+                            text = versionLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onExportLog),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LogExportIcon(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "导出日志",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
             HorizontalDivider(color = ext.cardBorder)
@@ -2258,5 +2613,34 @@ private fun StatusIcon(tone: Tone, busy: Boolean, tint: Color, modifier: Modifie
                 drawCircle(color = tint, radius = r * 0.45f, center = center)
             }
         }
+    }
+}
+
+@Composable
+private fun LogExportIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val stroke = size.minDimension * 0.13f
+        val s = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val box = Path().apply {
+            moveTo(size.width * 0.52f, size.height * 0.20f)
+            lineTo(size.width * 0.22f, size.height * 0.20f)
+            lineTo(size.width * 0.22f, size.height * 0.80f)
+            lineTo(size.width * 0.80f, size.height * 0.80f)
+            lineTo(size.width * 0.80f, size.height * 0.50f)
+        }
+        drawPath(box, color = color, style = s)
+        drawLine(
+            color = color,
+            start = Offset(size.width * 0.46f, size.height * 0.54f),
+            end = Offset(size.width * 0.82f, size.height * 0.18f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        val arrow = Path().apply {
+            moveTo(size.width * 0.58f, size.height * 0.18f)
+            lineTo(size.width * 0.82f, size.height * 0.18f)
+            lineTo(size.width * 0.82f, size.height * 0.42f)
+        }
+        drawPath(arrow, color = color, style = s)
     }
 }

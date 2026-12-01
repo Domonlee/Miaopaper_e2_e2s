@@ -168,15 +168,17 @@ RTC_DATA_ATTR static struct {
     uint16_t book_idx;
     uint8_t time_synced;       /* 1 = POSIX RTC 已初始化，可跨深睡连续走时 */
     uint8_t clock_calibrated;  /* 1 = 时间曾对时/恢复过，允许落盘 clock.bin */
-    uint8_t has_backlight;     /* 1 = E2S 探测到 AW2023 背光芯片，深睡满 2 秒立刻预亮 */
+    uint8_t has_backlight;     /* 1 = E2S 探测到 AW2023 背光芯片，深睡满 1 秒立刻预亮 */
     uint8_t backlight_level;   /* 进深睡前保存的背光档位（0..3） */
     uint32_t char_pos;
 } s_rtc;
-static uint8_t s_woke_unlock;  /* 本次冷启动是否通过长按 ○ 从锁屏深睡成功唤醒 */
-static uint8_t s_woke_charge;  /* 本次冷启动是否由插充电器 EXT1 唤醒 */
-static uint32_t s_clock_saved_unix; /* 上次写入 /sdcard/mp/clock.bin 的时间戳 */
-static uint8_t s_lock_ok_down;      /* 浅锁屏态正在按住 ○ 键等待满 2 秒唤醒 */
-static uint32_t s_lock_ok_down_ms;  /* 浅锁屏态 ○ 键按下时刻 */
+static uint8_t s_woke_unlock;          /* 本次冷启动是否通过长按 ○ 从锁屏深睡成功唤醒 */
+static uint8_t s_woke_charge;          /* 本次冷启动是否由插充电器 EXT1 唤醒 */
+static uint32_t s_clock_saved_unix;    /* 上次写入 /sdcard/mp/clock.bin 的时间戳 */
+static uint8_t s_lock_ok_down;         /* 浅锁屏态正在按住 ○ 键等待满 1 秒唤醒 */
+static uint32_t s_lock_ok_down_ms;     /* 浅锁屏态 ○ 键按下时刻 */
+static uint8_t s_lock_unlock_swallow_ok; /* 浅锁屏 1 秒解锁后吞掉同一按住周期内残留 LONG/CLICK */
+static uint8_t s_store_preloaded;      /* 由 main.c 标记 mp_store_init 已完成，boot 消费一次后清零 */
 
 #ifdef CONFIG_PM_ENABLE
 static esp_pm_lock_handle_t s_pm_cpu_lock;
@@ -388,7 +390,7 @@ void mp_app_early_wake_check(void)
         /* 留出 10 ms 等待 RTC->数字 IO MUX 切换与上拉电平建立稳定后再采样。 */
         vTaskDelay(pdMS_TO_TICKS(10));
 
-        /* 持续按住满 MP_WAKE_HOLD_MS（叠加启动耗时约 2 秒）即刻放行唤醒，无需松手；
+        /* 持续按住满 MP_WAKE_HOLD_MS（叠加启动耗时约 1 秒）即刻放行唤醒，无需松手；
          * 采用连续 2 次高电平确认（40 ms 去抖），防止按键瞬间接触抖动误踢回深睡。 */
         uint32_t elapsed = 0;
         uint8_t high_streak = 0;
@@ -407,9 +409,9 @@ void mp_app_early_wake_check(void)
         if (elapsed >= MP_WAKE_HOLD_MS) {
             s_woke_unlock = 1;
             s_rtc.deep_locked = 0;
-            /* 满 2 秒放行瞬间即刻点亮背光（无需等 SD/显示初始化），告知用户已唤醒可松手。 */
+            /* 满 1 秒放行瞬间即刻点亮背光（无需等 SD/显示初始化），告知用户已唤醒可松手。 */
             if (s_rtc.has_backlight && s_rtc.backlight_level > 0u) {
-                (void)mp_backlight_init(s_rtc.backlight_level);
+                (void)mp_backlight_prelight(s_rtc.backlight_level);
             }
             return;
         }
@@ -1433,6 +1435,7 @@ static void open_book_info(void);
 static void read_enter_jump(void);
 static void delete_enter(void);
 static void enter_time_set(void);
+static void bl_popup_discard_silent(void);
 static uint8_t days_in_month(uint8_t m, uint16_t y);
 static void apply_time(uint32_t unix_s, uint16_t year, uint8_t month,
                        uint8_t day, uint8_t week, uint32_t now);
@@ -1449,6 +1452,7 @@ static void go_screen(uint8_t screen, uint8_t force_full)
     if (mp_app_state.screen == MP_SCREEN_RESTORE) {
         clear_restore_arm();
     }
+    bl_popup_discard_silent();
     uint32_t now = now_ms();
     if (mp_app_state.screen == MP_SCREEN_READ && screen != MP_SCREEN_READ) {
         read_time_flush(now);
@@ -2193,7 +2197,7 @@ static void unlock(uint32_t now)
     mp_app_state.lock_prompt = 0;
     mp_app_state.lock_prompt_until_ms = 0;
     mp_app_state.pending_ok = 0;
-    /* 满 2 秒解锁瞬间先恢复背光再读盘刷屏，零延迟反馈已唤醒可松手。 */
+    /* 满 1 秒解锁瞬间先恢复背光再读盘刷屏，零延迟反馈已唤醒可松手。 */
     if (mp_app_state.has_backlight) {
         (void)mp_backlight_set(mp_settings.backlight_level);
     }
@@ -2463,6 +2467,20 @@ static void bl_popup_cancel(void)
     page_commit();
 }
 
+/* 静默关闭未确认的背光浮窗并恢复进入前亮度（用于切屏兜底，不额外触发旧屏重绘）。 */
+static void bl_popup_discard_silent(void)
+{
+    if (!mp_app_state.bl_popup) {
+        return;
+    }
+    uint8_t saved = mp_app_state.bl_saved_level % MP_BACKLIGHT_LEVEL_COUNT;
+    mp_app_state.bl_edit_level = saved;
+    if (mp_app_state.has_backlight) {
+        (void)mp_backlight_set(saved);
+    }
+    mp_app_state.bl_popup = 0;
+}
+
 static void settings_step(int dir)
 {
     uint8_t count = 0;
@@ -2706,7 +2724,12 @@ static void on_ok_long(uint32_t now)
         return;
     }
     if (mp_app_state.screen == MP_SCREEN_LOCK) {
-        /* 浅锁屏统一要求持续按住 ○ 键满 2 秒才解锁（无需松手），由 poll_lock_unlock 接管。 */
+        /* 仅确认进入锁屏后收到过新的 OK DOWN 才就地解锁，防止长按锁屏未松手或误发自解锁。 */
+        if (s_lock_ok_down) {
+            s_lock_ok_down = 0;
+            s_lock_unlock_swallow_ok = 0;
+            unlock(now);
+        }
         return;
     }
     if (mp_app_state.screen == MP_SCREEN_DELETE) {
@@ -2922,7 +2945,7 @@ static void on_long(uint8_t key, uint32_t now)
         break;
 
     case MP_SCREEN_SELECT:
-        if (key == MP_KEY_RIGHT || key == MP_KEY_CANCEL) {
+        if (key == MP_KEY_CANCEL) {
             open_clock(0);
         } else if (key == MP_KEY_MENU) {
             bl_popup_open();
@@ -2930,7 +2953,7 @@ static void on_long(uint8_t key, uint32_t now)
         break;
 
     case MP_SCREEN_READ:
-        if (key == MP_KEY_RIGHT || key == MP_KEY_CANCEL) {
+        if (key == MP_KEY_CANCEL) {
             read_exit(MP_SCREEN_CLOCK);   /* 保存进度 -> 时钟 */
         } else if (key == MP_KEY_MENU) {
             bl_popup_open();
@@ -2938,7 +2961,7 @@ static void on_long(uint8_t key, uint32_t now)
         break;
 
     case MP_SCREEN_SETTINGS:
-        if (key == MP_KEY_LEFT || key == MP_KEY_CANCEL) {
+        if (key == MP_KEY_CANCEL) {
             open_clock(0);
         } else if (key == MP_KEY_MENU) {
             bl_popup_open();
@@ -3044,6 +3067,8 @@ static void mp_app_key_dispatch(uint8_t key, uint8_t ev, uint32_t now)
 
     if (ev == KEY_EV_DOWN) {
         if (key == MP_KEY_OK) {
+            /* 新一次按住周期开始：清除上一次 1 秒解锁后遗留的 OK 事件吞噬标志。 */
+            s_lock_unlock_swallow_ok = 0;
             /* armed 之后必须见到新的 OK DOWN 才认 LONG（§8.3）；
              * 不清 pending_ok——§2.3 的冻结算法只在 CLICK 上判双击。 */
             if (mp_app_state.restore_armed) {
@@ -3066,9 +3091,19 @@ static void mp_app_key_dispatch(uint8_t key, uint8_t ev, uint32_t now)
 
     if (key == MP_KEY_OK) {
         if (ev == KEY_EV_LONG) {
+            if (s_lock_unlock_swallow_ok) {
+                /* 吞掉 1 秒解锁后同一按住周期内紧随到达的 LONG，防止刚刚解锁就被立即重锁。 */
+                s_lock_unlock_swallow_ok = 0;
+                return;
+            }
             on_ok_long(now);
         } else if (ev == KEY_EV_CLICK) {
             s_lock_ok_down = 0;
+            if (s_lock_unlock_swallow_ok) {
+                /* 吞掉解锁后极速松手可能残留的 CLICK，避免误翻页或误触发主页点击。 */
+                s_lock_unlock_swallow_ok = 0;
+                return;
+            }
             if (mp_app_state.screen == MP_SCREEN_RESTORE) {
                 return;               /* 确认页 OK 短按无动作 */
             }
@@ -4028,7 +4063,7 @@ static void ble_ota_end(void)
     reply_st(MP_OP_OTA_END, MP_ST_OK);
     vTaskDelay(pdMS_TO_TICKS(350));
 
-    mp_ble_stop();
+    mp_ble_shutdown();
     display_sleep();
     if (mp_app_state.has_backlight) {
         mp_backlight_suspend();
@@ -4320,7 +4355,7 @@ static void __attribute__((noreturn)) low_batt_shutdown(void)
     mp_app_flush_progress();
     clock_snapshot_save(true);
     s_rtc.deep_locked = 0;
-    mp_ble_stop();
+    mp_ble_shutdown();
 
     /* 终态空电池全刷（不使用 scene_commit 的异步 request_full，必须等刷完再睡）。 */
     mp_app_state.screen = MP_SCREEN_LOW_BATT;
@@ -4363,7 +4398,7 @@ static uint8_t auto_lock_blocked(void)
         return 1;
     }
     if (mp_app_state.debug_mode || mp_app_state.uploading ||
-        mp_app_state.charge_popup) {
+        mp_app_state.charge_popup || mp_app_state.bl_popup) {
         return 1;
     }
     if (mp_ble_connected()) {
@@ -4455,7 +4490,7 @@ static void __attribute__((noreturn)) lock_deep_sleep_enter(void)
     s_rtc.backlight_level = mp_settings.backlight_level;
     s_rtc.char_pos = mp_app_state.char_pos;
 
-    mp_ble_stop();
+    mp_ble_shutdown();
     display_sleep();
     if (mp_app_state.has_backlight) {
         mp_backlight_deep_sleep();
@@ -4528,7 +4563,7 @@ static void poll_charging(uint32_t now)
     }
 }
 
-/* 浅锁屏态轮询 ○ 键按住时长：持续按满 MP_LOCK_UNLOCK_MS (2 秒) 即刻唤醒，无需松手。 */
+/* 浅锁屏态轮询 ○ 键按住时长：持续按满 MP_LOCK_UNLOCK_MS (1 秒) 即刻唤醒，无需松手。 */
 static void poll_lock_unlock(uint32_t now)
 {
     if (!s_lock_ok_down) {
@@ -4544,6 +4579,7 @@ static void poll_lock_unlock(uint32_t now)
         return;
     }
     if ((uint32_t)(now - s_lock_ok_down_ms) >= MP_LOCK_UNLOCK_MS) {
+        s_lock_unlock_swallow_ok = 1;
         s_lock_ok_down = 0;
         unlock(now);
     }
@@ -4671,10 +4707,17 @@ void mp_app_tick(uint32_t now)
  * 启动 / 事件驱动主循环
  * ------------------------------------------------------------------ */
 
+void mp_app_mark_store_ready(void)
+{
+    s_store_preloaded = 1;
+}
+
 void mp_app_boot(void)
 {
     uint8_t ok;
+    uint8_t preloaded = s_store_preloaded;
 
+    s_store_preloaded = 0;
     memset(&mp_app_state, 0, sizeof(mp_app_state));
     memset(s_lock_img, 0, sizeof(s_lock_img));
     memset(&s_ui, 0, sizeof(s_ui));
@@ -4694,6 +4737,7 @@ void mp_app_boot(void)
     s_toc_win_n = 0;
     s_lock_ok_down = 0;
     s_lock_ok_down_ms = 0;
+    s_lock_unlock_swallow_ok = 0;
 
     s_app_task = xTaskGetCurrentTaskHandle();
     input_set_wake_cb(app_wake);
@@ -4738,9 +4782,10 @@ void mp_app_boot(void)
     s_day_index = MP_TIME_DEFAULT_UNIX / 86400u;
     s_clock_saved_unix = 0;
 
-    /* 1) 存储先就绪：这样冷启动若硬件 RTC 因彻底掉电丢失，可从 /sdcard/mp/clock.bin 恢复。 */
+    /* 1) 存储先就绪：这样冷启动若硬件 RTC 因彻底掉电丢失，可从 /sdcard/mp/clock.bin 恢复。
+     *    若 main.c 已调用过 mp_store_init() 并标记预加载，直接复用结果跳过重复读盘。 */
     ok = storage_sd_ok() ? 1 : 0;
-    if (ok) {
+    if (ok && !preloaded) {
         ok = mp_store_init() == 0 ? 1 : 0;
     }
     mp_app_state.storage_ok = ok;

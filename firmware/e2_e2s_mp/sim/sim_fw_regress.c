@@ -162,8 +162,8 @@ static void press_long(key_id_t key)
     tick_now();
 }
 
-/* 模拟锁屏态按住 ○ 键持续 hold_ms 毫秒：满 2 秒时在尚未松手前即应立即唤醒，
- * 未满 2 秒提前松手则不解锁。 */
+/* 模拟锁屏态按住 ○ 键持续 hold_ms 毫秒：满 1 秒时在尚未松手前即应立即唤醒，
+ * 未满 1 秒提前松手则不解锁。 */
 static void hold_lock_ok(uint32_t hold_ms)
 {
     sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
@@ -863,10 +863,10 @@ static void test_t05_lock_image_upload_readback_and_mapping(void)
         }
     }
 
-    /* 锁屏状态下短按其他键弹出解锁提示页；按住 OK 1.2 秒松手不解锁；按住满 2 秒无需松手立刻解锁 */
+    /* 锁屏状态下短按其他键弹出解锁提示页；按住 OK 0.6 秒松手不解锁；按住满 1 秒无需松手立刻解锁 */
     press_click(KEY_NEXT);
     CHECK_EQ_U(mp_app_state.lock_prompt, 1u);
-    hold_lock_ok(1200u);
+    hold_lock_ok(600u);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
     hold_lock_ok(MP_LOCK_UNLOCK_MS);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
@@ -929,7 +929,7 @@ static void test_t06_auto_lock_backlight_and_ble_power_save(void)
     CHECK_EQ_U(mp_ble_running(), 0u);
     CHECK_EQ_U(mp_settings.ble_enabled, 0u);
 
-    /* 在锁屏关蓝牙后进入深睡前（2 秒宽限内）按住 OK 满 2 秒立即解锁（期间不误进深睡）：
+    /* 在锁屏关蓝牙后进入深睡前（2 秒宽限内）按住 OK 满 1 秒立即解锁（期间不误进深睡）：
      * 断言回到 READ 页，并且背光自动恢复为 2 档！ */
     hold_lock_ok(MP_LOCK_UNLOCK_MS);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
@@ -1108,8 +1108,8 @@ static void t08_boot2a_short_press_rejected(const char *rtc_file)
     /* 模拟深睡过去 2 小时 3 分钟 */
     sim_hal_sleep_advance_ms((2ULL * 3600ULL + 3ULL * 60ULL) * 1000ULL);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    /* 短按或不足 2 秒误触：OK 仅按 1000 ms（< MP_WAKE_HOLD_MS=1650 ms） */
-    sim_hal_set_ok_hold_ms(1000u);
+    /* 短按或不足 1 秒误触：OK 仅按 300 ms（< MP_WAKE_HOLD_MS=540 ms） */
+    sim_hal_set_ok_hold_ms(300u);
 
     int trap = setjmp(*sim_hal_trap_buf());
     if (trap == 0) {
@@ -1129,13 +1129,13 @@ static void t08_boot2a_short_press_rejected(const char *rtc_file)
 
 static void t08_boot2b_long_hold_wake_and_clock(const char *rtc_file)
 {
-    /* 全新进程再次唤醒：持续按住 OK 满 2 秒（在 early_wake_check 中按满 1650 ms，无需松手即唤醒）。 */
+    /* 全新进程再次唤醒：持续按住 OK 满 1 秒（在 early_wake_check 中按满 540 ms，无需松手即唤醒）。 */
     sim_hal_init();
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     /* 推进 2 小时 3 分钟（从 2026-02-28 23:58:42+ -> 2026-03-01 02:01+，周日） */
     sim_hal_sleep_advance_ms((2ULL * 3600ULL + 3ULL * 60ULL) * 1000ULL);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(3000u); /* 按满 1650 ms 时仍未松手即刻唤醒 */
+    sim_hal_set_ok_hold_ms(1500u); /* 按满 540 ms 时仍未松手即刻唤醒 */
 
     mp_app_early_wake_check();
     mp_app_boot();
@@ -1964,7 +1964,7 @@ static void t15_step3_recover_from_forced_pad_hold(const char *rtc_file)
     sim_hal_sleep_advance_ms(600000ULL);
     sim_hal_force_rtc_pad_hold(1ULL << BOARD_KEY_OK_GPIO);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(3000u); /* 持续按住无需松手，满 MP_WAKE_HOLD_MS 即刻唤醒 */
+    sim_hal_set_ok_hold_ms(1500u); /* 持续按住 1 秒无需松手，满 MP_WAKE_HOLD_MS 即刻唤醒 */
 
     mp_app_early_wake_check();
     CHECK_EQ_U(sim_hal_rtc_pad_held_mask(), 0ULL);
@@ -2565,7 +2565,7 @@ static void test_t19_read_direction_portrait_and_rotation(void)
 }
 
 /* ------------------------------------------------------------------ *
- * T20：浅锁屏/深睡锁屏按住 ○ 键满 2 秒即刻唤醒亮屏（无需松手）与边界防御
+ * T20：浅锁屏/深睡锁屏按住 ○ 键满 1 秒即刻唤醒亮屏（无需松手）与边界防御
  * ------------------------------------------------------------------ */
 static void t20_step1_lock_deep_sleep_with_bl(const char *rtc_file)
 {
@@ -2598,12 +2598,12 @@ static void t20_step1_lock_deep_sleep_with_bl(const char *rtc_file)
 
 static void t20_step2a_short_hold_keeps_bl_off(const char *rtc_file)
 {
-    /* 短按误触 1000 ms（< MP_WAKE_HOLD_MS）：直接回到深睡且背光保持熄灭 */
+    /* 短按误触 300 ms（< MP_WAKE_HOLD_MS=540）：直接回到深睡且背光保持熄灭 */
     sim_hal_init();
     sim_hal_set_backlight_hw(true);
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(1000u);
+    sim_hal_set_ok_hold_ms(300u);
 
     int trap = setjmp(*sim_hal_trap_buf());
     if (trap == 0) {
@@ -2619,13 +2619,13 @@ static void t20_step2a_short_hold_keeps_bl_off(const char *rtc_file)
 
 static void t20_step2b_long_hold_prelights_bl_before_release(const char *rtc_file)
 {
-    /* 持续按住 ○ 3000 ms（> MP_WAKE_HOLD_MS）：early_wake_check 返回瞬间尚未松手也不等 boot，
+    /* 持续按住 ○ 1500 ms（> MP_WAKE_HOLD_MS）：early_wake_check 返回瞬间尚未松手也不等 boot，
      * 背光应已立即点亮到 2 档！ */
     sim_hal_init();
     sim_hal_set_backlight_hw(true);
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(3000u);
+    sim_hal_set_ok_hold_ms(1500u);
 
     mp_app_early_wake_check();
     /* 关键断言：尚未松手（GPIO8 仍为 0），也尚未跑 mp_app_boot()，背光已立刻亮起 */
@@ -2673,7 +2673,7 @@ static void t20_step4_zero_bl_wake_stays_off(const char *rtc_file)
     sim_hal_set_backlight_hw(true);
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(3000u);
+    sim_hal_set_ok_hold_ms(1500u);
 
     mp_app_early_wake_check();
     CHECK(sim_hal_backlight_hw_level() == 0u);
@@ -2681,10 +2681,10 @@ static void t20_step4_zero_bl_wake_stays_off(const char *rtc_file)
     sim_hal_shutdown();
 }
 
-static void test_t20_hold_ok_2s_immediate_wake_and_prelight(void)
+static void test_t20_hold_ok_1s_immediate_wake_and_prelight(void)
 {
-    /* 1) 浅锁屏：按住 ○ 到 1950 ms 仍锁屏熄灯；满 2000 ms（GPIO8 仍低未松手）即刻解锁亮背光；
-     *    之后松手不误触发点击切换页面。 */
+    /* 1) 浅锁屏：按住 ○ 到 950 ms 仍锁屏熄灯；满 1000 ms（GPIO8 仍低未松手）即刻解锁亮背光；
+     *    紧随到达的同一周期 KEY_EV_LONG 必须被精准吞掉（绝不秒重锁）！ */
     sim_hal_init();
     sim_hal_set_backlight_hw(true);
     mp_app_boot();
@@ -2699,42 +2699,93 @@ static void test_t20_hold_ok_2s_immediate_wake_and_prelight(void)
     sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
     mp_app_key(KEY_OK, KEY_EV_DOWN, now32());
     uint32_t elapsed = 0;
-    bool long_sent = false;
-    while (elapsed < 1950u) {
-        uint32_t step = 1950u - elapsed;
+    while (elapsed < 950u) {
+        uint32_t step = 950u - elapsed;
         if (step > 50u) {
             step = 50u;
         }
         sim_hal_advance_ms(step);
         elapsed += step;
-        if (!long_sent && elapsed >= MP_LONG_MS) {
-            long_sent = true;
-            mp_app_key(KEY_OK, KEY_EV_LONG, now32());
-        }
         tick_now();
     }
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
     CHECK(sim_hal_backlight_is_suspended());
 
-    /* 再按 50 ms 达到精确 2000 ms（不松手）：立刻回到 CLOCK 且背光亮至 2 档 */
+    /* 再按 50 ms 达到精确 1000 ms（poll_lock_unlock 先解锁，此时尚未松手且 LONG 未到）：立刻回到 CLOCK 亮背光 */
     sim_hal_advance_ms(50u);
     tick_now();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
     CHECK(!sim_hal_backlight_is_suspended());
     CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
 
-    /* 松手释放（GPIO8 回高，且长按超过 800 ms 不再发 CLICK），不应误入 SELECT */
+    /* 竞态 1：10 ms 后同一按住周期的 KEY_EV_LONG 到达，绝不能把刚刚解锁的界面重新锁屏！ */
+    sim_hal_advance_ms(10u);
+    mp_app_key(KEY_OK, KEY_EV_LONG, now32());
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    /* 松手释放 */
     sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
     sim_hal_advance_ms(100u);
     tick_now();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
 
-    /* 2) 浅锁屏临近深睡边界（最后 60 ms 去抖窗口按下 ○ 尚未出 KEY_EV_DOWN）：不得误进深睡 */
-    mp_settings.ble_enabled = 0;
-    mp_ble_stop();
+    /* 竞态 2：poll_lock_unlock 先解锁后若用户极速松手抢在 LONG 前发出 KEY_EV_CLICK，也必须被吞掉（不触发阅读翻页或首页点击） */
+    sim_hal_ble_connect(true, 247);
+    const uint8_t t20_book[] = "Page one line 1.\nPage one line 2.\nPage two content for swallow check.\n";
+    (void)ble_upload_book("RaceBook", t20_book, (uint32_t)(sizeof(t20_book) - 1u), MP_ENC_ASCII);
+    sim_hal_ble_connect(false, 247);
+    press_click(KEY_NEXT); /* SELECT */
+    press_ok_single();     /* READ */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    uint32_t pos_before = mp_app_state.char_pos;
+
+    press_long(KEY_OK);
+    /* 竞态 4：刚从 READ 长按锁屏后继续按住不松手（无新 OK DOWN），绝不能误自解锁 */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
+    advance_ticks(1500u, 100u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_advance_ms(50u);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+
+    /* 重新按下满 1000 ms 由 poll_lock_unlock 解锁回 READ，随后极速松手发 KEY_EV_CLICK：不得误翻页 */
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
+    mp_app_key(KEY_OK, KEY_EV_DOWN, now32());
+    sim_hal_advance_ms(MP_LOCK_UNLOCK_MS);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_advance_ms(10u);
+    mp_app_key(KEY_OK, KEY_EV_CLICK, now32());
+    sim_hal_advance_ms(MP_DCLICK_MS + 20u);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.char_pos, pos_before);
+
+    /* 竞态 3：锁屏后重新按满 1 秒时若 KEY_EV_LONG 先于 tick_now() 到达，on_ok_long 应就地解锁；
+     * 且松手后下一次新的长按仍可正常锁屏。 */
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
+    mp_app_key(KEY_OK, KEY_EV_DOWN, now32());
+    sim_hal_advance_ms(MP_LONG_MS);
+    mp_app_key(KEY_OK, KEY_EV_LONG, now32());
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_advance_ms(50u);
+    tick_now();
     press_long(KEY_OK);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
 
+    /* 2) 浅锁屏临近深睡边界（最后 60 ms 去抖窗口按下 ○ 尚未出 KEY_EV_DOWN）：不得误进深睡 */
+    mp_settings.ble_enabled = 0;
+    mp_ble_stop();
     sim_hal_arm_trap(false);
     advance_ticks(MP_LOCK_SLEEP_GRACE_MS - 10u, 200u);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
@@ -2749,7 +2800,7 @@ static void test_t20_hold_ok_2s_immediate_wake_and_prelight(void)
     sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
     sim_hal_shutdown();
 
-    /* 3) 深睡唤醒：短按拒醒保持关灯 + 按满 2 秒立刻预亮背光 + 0 档不误亮 */
+    /* 3) 深睡唤醒：短按拒醒保持关灯 + 按满 1 秒立刻预亮背光 + 0 档不误亮 */
     const char *rtc_bl2 = "./t20_rtc_bl2.bin";
     const char *rtc_bl0 = "./t20_rtc_bl0.bin";
     CHECK(run_child_step(t20_step1_lock_deep_sleep_with_bl, rtc_bl2) == 0);
@@ -2757,6 +2808,120 @@ static void test_t20_hold_ok_2s_immediate_wake_and_prelight(void)
     CHECK(run_child_step(t20_step2b_long_hold_prelights_bl_before_release, rtc_bl2) == 0);
     CHECK(run_child_step(t20_step3_zero_bl_deep_sleep, rtc_bl0) == 0);
     CHECK(run_child_step(t20_step4_zero_bl_wake_stays_off, rtc_bl0) == 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * T21：禁止方向键长按误回主页 + 背光浮窗全闭环 + 深睡蓝牙卸载校验
+ * ------------------------------------------------------------------ */
+static void test_t21_nav_long_press_and_bl_popup_lifecycle(void)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    mp_app_boot();
+
+    /* 上传一本书以便测试书库与阅读页行为。 */
+    sim_hal_ble_connect(true, 247);
+    const uint8_t text[] = "Line 1 content for T21 test.\nLine 2 content for testing.\n";
+    uint16_t slot = ble_upload_book("T21 Book", text,
+                                    (uint32_t)(sizeof(text) - 1u), MP_ENC_ASCII);
+    sim_hal_ble_connect(false, 247);
+
+    /* 1) 设置页长按左键不得误回主页，仅 × 长按回主页。 */
+    press_click(KEY_PREV); /* CLOCK -> SETTINGS */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    press_long(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    press_long(KEY_MENU); /* × 长按回主页 */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+
+    /* 2) 书库页长按右键不得误回主页；进入阅读页后长按左右键亦不得误回主页。 */
+    press_click(KEY_NEXT); /* CLOCK -> SELECT */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SELECT);
+    press_long(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SELECT);
+    press_ok_single(); /* SELECT -> READ */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+
+    press_long(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    press_long(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+
+    /* 独立取消键 × 长按仍正常保存进度并返回时钟主页，再重进阅读页。 */
+    press_long(KEY_MENU);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+
+    /* 3) 阅读页打开背光浮窗调至 2 档（未按 ○ 确认保存，settings 仍为 0）。 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    CHECK_EQ_U(mp_settings.backlight_level, 0u);
+
+    /* 浮窗展开期间长按右键必须被严格拦截且停留在阅读页。 */
+    press_long(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+
+    /* 4) 浮窗展开期间阻断自动锁屏（即使超过 60 秒超时也不锁屏）。 */
+    mp_settings.sleep_timeout_idx = 0; /* 60 s */
+    advance_ticks(65000u, 1000u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+
+    /* 5) 通过 BLE 0x21 删书触发 go_screen(MP_SCREEN_CLOCK, 1) 强制切屏：
+     *    必须静默收起浮窗、恢复旧背光 0 档，且不遗留按键拦截。 */
+    sim_hal_ble_connect(true, 247);
+    uint8_t del_arg[2] = {(uint8_t)(slot & 0xFFu), (uint8_t)(slot >> 8)};
+    ble_send(MP_OP_BOOK_DELETE, del_arg, 2);
+    sim_hal_ble_connect(false, 247);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK_EQ_U(mp_app_state.bl_popup, 0u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+
+    /* 切回主页后按键链路必须完整恢复（左键进设置 -> × 返回时钟）。 */
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    press_click(KEY_MENU);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+
+    /* 主页长按 ▭ 打开浮窗调到 2 档并按 ○ 确认保存，硬件与设置均持久化为 2 档。 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.bl_popup, 0u);
+    CHECK_EQ_U(mp_settings.backlight_level, 2u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+
+    /* 6) 关蓝牙后锁屏进深睡：必须调用 mp_ble_shutdown() 彻底卸载协议栈。 */
+    press_click(KEY_PREV); /* CLOCK -> SETTINGS（默认选中第 0 行蓝牙开关） */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    CHECK_EQ_U(mp_app_state.set_sel, 0u);
+    press_ok_single();     /* 蓝牙：开 -> 关 */
+    CHECK_EQ_U(mp_settings.ble_enabled, 0u);
+    CHECK_EQ_U(mp_ble_running(), 0u);
+    press_click(KEY_MENU); /* SETTINGS -> CLOCK */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+
+    uint32_t sd0 = sim_hal_ble_shutdown_calls();
+    press_long(KEY_OK); /* 锁屏 */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(MP_LOCK_SLEEP_GRACE_MS + 2000u, 500u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK(sim_hal_ble_shutdown_calls() >= sd0 + 1u);
+
+    sim_hal_shutdown();
 }
 
 /* ------------------------------------------------------------------ *
@@ -2791,7 +2956,8 @@ static const fw_test_t k_tests[] = {
     { "T17",  "屏幕周期页内合并 GC / 微调页暂缓全刷 / 关闭空闲突袭",     test_t17_display_gc_policy_and_interactive_defer },
     { "T18",  "蓝牙关闭重开 / 连接态关栈清残留 / 启动失败状态回退",      test_t18_ble_toggle_restart_and_error_rollback },
     { "T19",  "阅读方向（横屏/竖屏）设置与顺时针 90 度旋转排版/分页/持久化", test_t19_read_direction_portrait_and_rotation },
-    { "T20",  "浅锁屏/深睡按住 ○ 2 秒即刻唤醒预亮背光与边界防误睡",      test_t20_hold_ok_2s_immediate_wake_and_prelight },
+    { "T20",  "浅锁屏/深睡按住 ○ 1 秒即刻唤醒预亮背光与竞态/边界防御", test_t20_hold_ok_1s_immediate_wake_and_prelight },
+    { "T21",  "禁止方向键长按误回主页 / 背光浮窗闭环 / 深睡蓝牙卸载",     test_t21_nav_long_press_and_bl_popup_lifecycle },
 };
 
 int main(int argc, char **argv)

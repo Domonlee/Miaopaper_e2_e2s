@@ -34,13 +34,13 @@
 #define MP_BLE_LOCK_OFF_MS 120000u
 #define MP_BLE_IDLE_OFF_MS 600000u
 
-/* 锁屏解锁与深睡唤醒：浅锁屏与深睡锁屏统一要求按住确认键 ○ 满 2 秒即刻唤醒（无需松手）。
- * 深睡冷启动 ROM+Bootloader 校验耗时约 300~350 ms，故 early_wake_check 内再持续确认
- * MP_WAKE_HOLD_MS (1650 ms)，使用户总按住体感精确对齐 2.0 秒。 */
-#define MP_LOCK_UNLOCK_MS 2000u
+/* 锁屏解锁与深睡唤醒：浅锁屏与深睡锁屏统一要求按住确认键 ○ 满 1 秒即刻唤醒（无需松手）。
+ * 深睡冷启动 ROM+Bootloader 校验与 RTC 校准耗时约 420~480 ms，故 early_wake_check
+ * 内再持续确认 MP_WAKE_HOLD_MS (540 ms)，使用户总按住体感精确对齐 1.0 秒。 */
+#define MP_LOCK_UNLOCK_MS 1000u
 #define MP_LOCK_SLEEP_GRACE_MS 10000u
 #define MP_LOCK_SLEEP_AFTER_BLE_MS 2000u
-#define MP_WAKE_HOLD_MS 1650u
+#define MP_WAKE_HOLD_MS 540u
 
 /* 低电关机门限：未充电且电量 < 3% 时全刷空电池提示屏并进入 deep sleep。 */
 #define MP_LOW_BATT_SHUTDOWN_PCT 3u
@@ -117,6 +117,9 @@ extern mp_app_state_t mp_app_state;
 
 /* 在外设初始化前执行：解除深睡 GPIO 保持、恢复 RTC 引脚，并过滤锁屏深睡短按误触。 */
 void mp_app_early_wake_check(void);
+
+/* 标记 main.c 已成功完成 mp_store_init()，让 mp_app_boot() 跳过重复读盘并在消费后清零。 */
+void mp_app_mark_store_ready(void);
 
 /* 由 main.c 在初始化完 display/storage/mp_store/input/power/mp_ble 后调用，
  * 永不返回。循环顺序见文件头。 */

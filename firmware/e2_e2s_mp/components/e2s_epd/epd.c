@@ -43,6 +43,10 @@
 #include "epd_lut_stock.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#include "esp_system.h"
+#endif
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -69,6 +73,11 @@ static int s_pad47 = -1;     /* 复位后 GPIO47 电平: 原厂用它分族 */
 static int s_family;         /* 1=BOE, 3=OED, 0=GD/unknown */
 static uint32_t s_partial_n, s_partial_ms, s_partial_total;
 static uint32_t s_full_n, s_full_ms;
+#ifdef ESP_PLATFORM
+#define EPD_RTC_FAMILY_MAGIC 0x45504431u
+RTC_DATA_ATTR static uint32_t s_rtc_epd_magic;
+RTC_DATA_ATTR static int s_rtc_epd_family;
+#endif
 
 /* 等待事件轨迹: 给 (1,241) 诊断用, 最多 8 条。 */
 typedef struct {
@@ -511,20 +520,38 @@ int epd_init(void)
         return -1;
     }
 
-    /* 原厂 discern: 复位 -> 等 ~100ms -> 读 47 分族。 */
-    hw_reset_ms(120);
-    s_stage = 1;
-    vTaskDelay(pdMS_TO_TICKS(100));
-    s_pad47 = gpio_get_level(EPD_PIN_BUSY);
-    if (s_pad47 == 0) {
-        s_family = 1; /* BOE/GD (SSD1680), 原厂不读 ID */
-    } else {
-        panel_read_id(s_id);
-        /* 读事务本身可能受 3 线半双工限制而不可靠; 47==1 时按 OED 处理。 */
-        s_family = 3;
+#ifdef ESP_PLATFORM
+    if (esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+        s_rtc_epd_magic == EPD_RTC_FAMILY_MAGIC &&
+        (s_rtc_epd_family == 1 || s_rtc_epd_family == 3)) {
+        /* 深睡唤醒且面板族已缓存在 RTC 慢速内存：复用已探明面板族，短脉冲唤醒屏控即可。 */
+        hw_reset_ms(12);
+        s_stage = 1;
+        s_pad47 = gpio_get_level(EPD_PIN_BUSY);
+        s_family = s_rtc_epd_family;
+        ESP_LOGI(TAG, "epd fast resume family=%d pad47=%d", s_family, s_pad47);
+    } else
+#endif
+    {
+        /* 原厂 discern: 复位 -> 等 ~100ms -> 读 47 分族。 */
+        hw_reset_ms(120);
+        s_stage = 1;
+        vTaskDelay(pdMS_TO_TICKS(100));
+        s_pad47 = gpio_get_level(EPD_PIN_BUSY);
+        if (s_pad47 == 0) {
+            s_family = 1; /* BOE/GD (SSD1680), 原厂不读 ID */
+        } else {
+            panel_read_id(s_id);
+            /* 读事务本身可能受 3 线半双工限制而不可靠; 47==1 时按 OED 处理。 */
+            s_family = 3;
+        }
+#ifdef ESP_PLATFORM
+        s_rtc_epd_magic = EPD_RTC_FAMILY_MAGIC;
+        s_rtc_epd_family = s_family;
+#endif
+        ESP_LOGW(TAG, "epd discern pad47=%d id=%02x%02x%02x%02x%02x family=%d",
+                 s_pad47, s_id[0], s_id[1], s_id[2], s_id[3], s_id[4], s_family);
     }
-    ESP_LOGW(TAG, "epd discern pad47=%d id=%02x%02x%02x%02x%02x family=%d",
-             s_pad47, s_id[0], s_id[1], s_id[2], s_id[3], s_id[4], s_family);
     s_stage = 2;
 
     s_ok = 0;

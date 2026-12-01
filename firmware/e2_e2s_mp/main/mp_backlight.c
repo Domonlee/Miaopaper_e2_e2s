@@ -41,13 +41,15 @@ static i2c_master_dev_handle_t s_dev;
 static uint8_t s_level;
 static bool s_probed;
 static bool s_supported;
+static bool s_suspended; /* 是否处于 STANDBY 待机熄灯态，防止 init() 误跳过重新上电 */
 #ifdef CONFIG_PM_ENABLE
-static esp_pm_lock_handle_t s_bl_on_lock; /* 背光常亮期间禁止自动轻睡 */
-static esp_pm_lock_handle_t s_bl_io_lock; /* 背光 I2C 通信期间禁止自动轻睡 */
+static esp_pm_lock_handle_t s_bl_on_lock;  /* 背光常亮期间禁止自动轻睡 */
+static esp_pm_lock_handle_t s_bl_io_lock;  /* 背光 I2C 通信期间禁止自动轻睡 */
+static esp_pm_lock_handle_t s_bl_apb_lock; /* 背光 I2C 通信期间锁定 APB 满频防 400 kHz 抖动 */
 static bool s_bl_on_held;
 #endif
 
-/* 懒初始化背光电源管理锁，确保开启亮灯与 I2C 访问期间不被自动轻睡打断。 */
+/* 懒初始化背光电源管理锁，确保开启亮灯与 I2C 访问期间不被自动轻睡或降频打断。 */
 static void bl_pm_init(void)
 {
 #ifdef CONFIG_PM_ENABLE
@@ -59,16 +61,23 @@ static void bl_pm_init(void)
         (void)esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "bl_i2c",
                                  &s_bl_io_lock);
     }
+    if (!s_bl_apb_lock) {
+        (void)esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "bl_apb",
+                                 &s_bl_apb_lock);
+    }
 #endif
 }
 
-/* 获取背光 I2C 事务锁，防止读改写及软复位轮询中途进轻睡导致失能。 */
+/* 获取背光 I2C 事务锁，防止读改写及软复位轮询中途进轻睡或降频导致失能。 */
 static void bl_io_acquire(void)
 {
 #ifdef CONFIG_PM_ENABLE
     bl_pm_init();
     if (s_bl_io_lock) {
         (void)esp_pm_lock_acquire(s_bl_io_lock);
+    }
+    if (s_bl_apb_lock) {
+        (void)esp_pm_lock_acquire(s_bl_apb_lock);
     }
 #endif
 }
@@ -77,6 +86,9 @@ static void bl_io_acquire(void)
 static void bl_io_release(void)
 {
 #ifdef CONFIG_PM_ENABLE
+    if (s_bl_apb_lock) {
+        (void)esp_pm_lock_release(s_bl_apb_lock);
+    }
     if (s_bl_io_lock) {
         (void)esp_pm_lock_release(s_bl_io_lock);
     }
@@ -307,6 +319,66 @@ static bool probe_chip(void)
     return true;
 }
 
+/* 尝试复位 I2C 主机状态机；若总线复位仍失败则重建 I2C 控制器实例。 */
+static void bl_bus_recover(void)
+{
+    dev_close();
+    if (s_bus != NULL) {
+        if (i2c_master_bus_reset(s_bus) != ESP_OK) {
+            bus_close();
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+}
+
+static esp_err_t bl_apply_hw(uint8_t lv, bool force_reset)
+{
+    esp_err_t err = dev_open();
+    if (err != ESP_OK) {
+        dev_close();
+        return err;
+    }
+
+    if (lv == 0) {
+        /* 关灯不能只写 PWM=0，必须关闭 LED0 使能、清 PWM 并切入 STANDBY。 */
+        err |= led0_turn_onoff(0);
+        err |= reg_write(AW2023_REG_PWM0, 0);
+        err |= led0_current_set(0);
+        err |= global_current_set(AW2023_OUTPUT_CURRENT_5MA);
+        err |= work_mode_set(AW2023_STANDBY_MODE);
+        dev_close();
+        return err;
+    }
+
+    if (force_reset || work_mode_get() != AW2023_ACTIVE_MODE) {
+        if (!soft_reset_ready()) {
+            dev_close();
+            return ESP_FAIL;
+        }
+        err |= work_mode_set(AW2023_ACTIVE_MODE);
+    }
+    err |= global_current_set(AW2023_OUTPUT_CURRENT_5MA);
+    err |= led0_current_set(15);
+    err |= reg_write(AW2023_REG_PWM0, k_pwm_level[lv]);
+    err |= led0_turn_onoff(1);
+    dev_close();
+    return err;
+}
+
+static esp_err_t bl_suspend_hw(void)
+{
+    esp_err_t err = dev_open();
+    if (err != ESP_OK) {
+        dev_close();
+        return err;
+    }
+    err |= led0_turn_onoff(0);
+    err |= reg_write(AW2023_REG_PWM0, 0);
+    err |= work_mode_set(AW2023_STANDBY_MODE);
+    dev_close();
+    return err;
+}
+
 int mp_backlight_set(uint8_t level)
 {
     if (!s_supported) {
@@ -316,58 +388,37 @@ int mp_backlight_set(uint8_t level)
     }
 
     uint8_t lv = clamp_level(level);
-    s_level = lv;
 
     bl_io_acquire();
-    if (dev_open() != ESP_OK) {
-        dev_close();
-        bl_io_release();
-        if (lv == 0) {
-            bl_hold_awake(false);
-        }
-        return -1;
+    esp_err_t err = bl_apply_hw(lv, false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "backlight lv=%u err=%d, recovering i2c bus",
+                 (unsigned)lv, (int)err);
+        bl_bus_recover();
+        err = bl_apply_hw(lv, true);
     }
+    bl_io_release();
 
-    esp_err_t err = ESP_OK;
     if (lv == 0) {
-        /* 关灯不能只写 PWM=0，必须关闭 LED0 使能、清 PWM 并切入 STANDBY。 */
-        err |= led0_turn_onoff(0);
-        err |= reg_write(AW2023_REG_PWM0, 0);
-        err |= led0_current_set(0);
-        err |= global_current_set(AW2023_OUTPUT_CURRENT_5MA);
-        esp_err_t st = work_mode_set(AW2023_STANDBY_MODE);
-        dev_close();
-        bl_io_release();
-        /* 无论 I2C 是否异常都释放常亮锁，允许进入自动轻睡省电 */
+        s_level = 0;
+        s_suspended = true;
+        /* 无论 I2C 是否异常都释放常亮锁，允许进入自动轻睡省电。 */
         bl_hold_awake(false);
-        if (st == ESP_OK && err == ESP_OK) {
+        if (err == ESP_OK) {
             ESP_LOGI(TAG, "backlight off (standby)");
             return 0;
         }
-        ESP_LOGW(TAG, "backlight off err=%d/%d", (int)err, (int)st);
+        ESP_LOGW(TAG, "backlight off err=%d", (int)err);
         return -1;
     }
-
-    if (work_mode_get() != AW2023_ACTIVE_MODE) {
-        if (!soft_reset_ready()) {
-            dev_close();
-            bl_io_release();
-            return -1;
-        }
-        err |= work_mode_set(AW2023_ACTIVE_MODE);
-    }
-    err |= global_current_set(AW2023_OUTPUT_CURRENT_5MA);
-    err |= led0_current_set(15);
-    err |= reg_write(AW2023_REG_PWM0, k_pwm_level[lv]);
-    err |= led0_turn_onoff(1);
-    dev_close();
-    bl_io_release();
 
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "backlight level=%u err=%d", (unsigned)lv, (int)err);
         return -1;
     }
-    /* 点亮成功后持续禁止自动轻睡，保证背光供电与 PWM 常亮稳定 */
+    s_level = lv;
+    s_suspended = false;
+    /* 点亮成功后持续禁止自动轻睡，保证背光供电与 PWM 常亮稳定。 */
     bl_hold_awake(true);
     ESP_LOGI(TAG, "backlight level=%u pwm=%u", (unsigned)lv,
              (unsigned)k_pwm_level[lv]);
@@ -376,6 +427,12 @@ int mp_backlight_set(uint8_t level)
 
 int mp_backlight_init(uint8_t level)
 {
+    uint8_t lv = clamp_level(level);
+    if (s_probed && s_supported && lv > 0u && lv == s_level && !s_suspended) {
+        /* 深睡早检阶段已完成探测并成功预亮同档位：跳过冗余 I2C 初始化。 */
+        bl_hold_awake(true);
+        return 0;
+    }
     if (!s_probed) {
         bl_io_acquire();
         s_supported = probe_chip();
@@ -384,9 +441,33 @@ int mp_backlight_init(uint8_t level)
     }
     if (!s_supported) {
         s_level = 0;
+        s_suspended = true;
         return -1;
     }
-    return mp_backlight_set(level);
+    return mp_backlight_set(lv);
+}
+
+int mp_backlight_prelight(uint8_t level)
+{
+    uint8_t lv = clamp_level(level);
+    if (lv == 0u) {
+        return 0;
+    }
+    if (!s_probed) {
+        bl_io_acquire();
+        bool ok = probe_chip();
+        bl_io_release();
+        if (!ok) {
+            /* 早检阶段瞬态探测失败不固化 s_probed，交给 mp_app_boot() 再次正常探测。 */
+            return -1;
+        }
+        s_supported = true;
+        s_probed = true;
+    }
+    if (!s_supported) {
+        return -1;
+    }
+    return mp_backlight_set(lv);
 }
 
 bool mp_backlight_supported(void)
@@ -407,20 +488,22 @@ void mp_backlight_suspend(void)
         return;
     }
     bl_io_acquire();
-    if (dev_open() == ESP_OK) {
-        (void)led0_turn_onoff(0);
-        (void)reg_write(AW2023_REG_PWM0, 0);
-        (void)work_mode_set(AW2023_STANDBY_MODE);
+    esp_err_t err = bl_suspend_hw();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "backlight suspend err=%d, recovering i2c bus", (int)err);
+        bl_bus_recover();
+        (void)bl_suspend_hw();
     }
-    dev_close();
     bl_io_release();
-    /* 锁屏前无条件释放常亮锁，恢复完整轻睡/深睡功耗控制 */
+    s_suspended = true;
+    /* 锁屏前无条件释放常亮锁，恢复完整轻睡/深睡功耗控制。 */
     bl_hold_awake(false);
 }
 
 void mp_backlight_deep_sleep(void)
 {
     mp_backlight_suspend();
+    s_suspended = true;
     bl_io_acquire();
     bus_close();
     bl_io_release();

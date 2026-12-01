@@ -10,7 +10,7 @@
 |---|---|---|
 | 系统架构与子系统 | [DESIGN.md](DESIGN.md) | 任务模型、启动顺序、刷新与页内合并 GC、深睡隔离、电池滤波、OTA 原理 |
 | 屏显文案与版式 | [COPY_DECK.md](COPY_DECK.md) | 禁止词表、白名单、19 屏与 2 浮窗逐字文案及底栏居中精确像素宽 |
-| 按键与交互行为 | [KEYMAP.md](KEYMAP.md) | 五键 GPIO 映射、350 ms 多击门、逐屏键位矩阵、2 秒长按解锁与恢复护栏 |
+| 按键与交互行为 | [KEYMAP.md](KEYMAP.md) | 五键 GPIO 映射、350 ms 多击门、逐屏键位矩阵、1 秒长按解锁与恢复护栏 |
 | BLE 与 OTA 协议 | [PROTOCOL.md](PROTOCOL.md) | GATT 服务、300 ms 主广播、`0x10..0x44`/`0xDD`、动态槽扩展与 `0x50..0x54` OTA |
 | 构建、刷入与验证 | [BUILD.md](BUILD.md) | 固件和 Android App 构建、蓝牙刷入流程、串口安全红线与 `sim/run.sh --check` |
 | 历史调研与逆向 | [FLASH_DUMP_FINDINGS.md](FLASH_DUMP_FINDINGS.md)、[E2_VS_E2S_FIRMWARE_DIFF.md](E2_VS_E2S_FIRMWARE_DIFF.md) | 8 MiB Flash 分区测绘、E2 与 E2S 二进制对比与 E2 黑屏排查实录 |

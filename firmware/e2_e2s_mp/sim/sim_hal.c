@@ -315,6 +315,7 @@ static bool s_ble_connected;
 static int s_ble_start_rc;
 static uint32_t s_ble_start_calls;
 static uint32_t s_ble_stop_calls;
+static uint32_t s_ble_shutdown_calls;
 static uint16_t s_ble_mtu;
 static uint8_t s_ble_upload;
 static void (*s_ble_time_cb)(const mp_time_t *t);
@@ -493,6 +494,7 @@ void sim_hal_init(void)
     s_ble_start_rc = 0;
     s_ble_start_calls = 0;
     s_ble_stop_calls = 0;
+    s_ble_shutdown_calls = 0;
     s_ble_mtu = 247;
     s_ble_upload = 0;
     s_ble_time_cb = NULL;
@@ -1075,6 +1077,14 @@ int mp_backlight_init(uint8_t level)
     return 0;
 }
 
+int mp_backlight_prelight(uint8_t level)
+{
+    if (level == 0u) {
+        return 0;
+    }
+    return mp_backlight_init(level);
+}
+
 bool mp_backlight_supported(void)
 {
     return s_bl_supported;
@@ -1302,6 +1312,7 @@ bool sim_hal_ble_adv_on(void) { return s_ble_adv; }
 void sim_hal_ble_set_start_rc(int rc) { s_ble_start_rc = rc; }
 uint32_t sim_hal_ble_start_calls(void) { return s_ble_start_calls; }
 uint32_t sim_hal_ble_stop_calls(void) { return s_ble_stop_calls; }
+uint32_t sim_hal_ble_shutdown_calls(void) { return s_ble_shutdown_calls; }
 
 int mp_ble_start(void)
 {
@@ -1318,6 +1329,14 @@ int mp_ble_start(void)
 void mp_ble_stop(void)
 {
     s_ble_stop_calls++;
+    s_ble_running = false;
+    s_ble_adv = false;
+    s_ble_connected = false;
+}
+
+void mp_ble_shutdown(void)
+{
+    s_ble_shutdown_calls++;
     s_ble_running = false;
     s_ble_adv = false;
     s_ble_connected = false;

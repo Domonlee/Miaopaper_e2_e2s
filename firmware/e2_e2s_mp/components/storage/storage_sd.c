@@ -23,6 +23,7 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "sdkconfig.h"
 #ifdef CONFIG_PM_ENABLE
@@ -211,11 +212,14 @@ static void sd_power_off(void)
     }
 }
 
-/* 先彻底下电放电复位，再拉低上电并立即锁存 GPIO34 防止轻睡期间掉电。 */
-static void sd_power_cycle_on(void)
+/* 先彻底下电放电复位，再拉低上电并立即锁存 GPIO34 防止轻睡期间掉电；
+ * 深睡首试前芯片供电本已切断，可跳过多余的 80 ms 放电等待以缩短唤醒延迟。 */
+static void sd_power_cycle_on(bool skip_off_delay)
 {
     sd_power_off();
-    vTaskDelay(pdMS_TO_TICKS(ST_SD_PWR_OFF_MS));
+    if (!skip_off_delay) {
+        vTaskDelay(pdMS_TO_TICKS(ST_SD_PWR_OFF_MS));
+    }
 
     if (s_pwr_ready) {
         (void)gpio_set_level(BOARD_SD_PWR_GPIO, ST_SD_PWR_KEEP_LEVEL);
@@ -312,9 +316,10 @@ int storage_init(void)
 
     sd_pm_acquire();
 
+    bool deep_wake = (esp_reset_reason() == ESP_RST_DEEPSLEEP);
     esp_err_t last = ESP_FAIL;
     for (int i = 0; i < ST_SD_TRY_COUNT; i++) {
-        sd_power_cycle_on();
+        sd_power_cycle_on(deep_wake && i == 0);
         last = sd_mount_once();
         if (last == ESP_OK) {
             s_sd_ok = true;
@@ -390,7 +395,7 @@ int storage_remount(void)
 
     esp_err_t last = ESP_FAIL;
     for (int i = 0; i < ST_SD_TRY_COUNT; i++) {
-        sd_power_cycle_on();
+        sd_power_cycle_on(false);
         esp_err_t err = sd_mount_once();
         last = err;
         if (err == ESP_OK) {

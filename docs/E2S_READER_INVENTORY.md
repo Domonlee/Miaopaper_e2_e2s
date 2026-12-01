@@ -68,5 +68,5 @@
 | 中文显示方案 | 仅评估了 Zpix 转 LVGL（方案 A）、抽原厂位图（方案 B）、FreeType（方案 C） | 实际落地方案为绕开 LVGL 与 FreeType，直接内嵌 HZK16（261,696 B）+ GB2312 映射表配合自研 1 bpp `gfx.c` 与 SIL OFL Inter 字体（`mp_font.c`） |
 | 刷机与 OTA 路径 | 仅有早期 Python CLI 脚本，建议自定义固件永不实现蓝牙 OTA 写入 | 正式落地 Android 应用 `app/E2SFlash/`（v1.2），同时兼容原厂 A5 刷写及阅读器原生 `0x50..0x54` BLE 原地自更新 |
 | BLE GATT 与恢复 | `badapple` 挂 FF00/FF01/FF02/FF03 A5 服务，靠 `(1,240)` 回原厂 | 阅读器挂 Miaopaper 兼容 GATT（`0x221F/0x331F`、`0x1F10/0x1F1F`、`0x180F`、`0x181A`、`0x180A`），恢复原厂由设备 **设置** 菜单触发二次确认执行 |
-| 电源与深睡 | 警告 `epd_deep_sleep()` 为空操作、深睡不可用、仅知线性电量公式 | 已完整实现 DFS（40 到 240 MHz）、Tickless 轻睡、锁屏与低电深睡、2 秒按住唤醒、外部 32.768 kHz 晶振持续走时与 `power_filter.c` 防抖滤波 |
+| 电源与深睡 | 警告 `epd_deep_sleep()` 为空操作、深睡不可用、仅知线性电量公式 | 已完整实现 DFS（40 到 240 MHz）、Tickless 轻睡、锁屏与低电深睡、1 秒按住唤醒、外部 32.768 kHz 晶振持续走时与 `power_filter.c` 防抖滤波 |
 | 早期参考价值保留 | LVGL v8.2.0 与 FreeType 2.13.2 裁减移植记录、`e2s_re` 协议字典 | 仍留在非仓库分发目录 `firmware/e2s_re/` 中作纯静态参考，严禁直接复用其 `epd`、`sdcard` 与 `a5` CRC 代码 |

@@ -173,8 +173,12 @@ typedef struct {
  * 失败不阻塞启动（返回非 0，界面与按键照常工作）。 */
 int mp_ble_start(void);
 
-/* 优雅断开并彻底关闭 NimBLE 与 BT 控制器（切断射频与晶振保活）；可再次 mp_ble_start()。 */
+/* 运行期优雅断开并停止广播，使 BT 控制器进入空闲 Modem Sleep 省电态；
+ * 不反初始化控制器与 Modem 电源域，可随时通过 mp_ble_start() 毫秒级恢复广播。 */
 void mp_ble_stop(void);
+
+/* 彻底停止并反初始化 NimBLE 与 BT 控制器（仅在进入深睡或重启前调用）。 */
+void mp_ble_shutdown(void);
 
 /* 1 = BLE 协议栈运行中，0 = 已彻底关闭。 */
 uint8_t mp_ble_running(void);

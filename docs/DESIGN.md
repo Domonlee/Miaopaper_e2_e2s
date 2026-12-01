@@ -19,7 +19,7 @@
 - **存储路径隔离**：`mp_store` 与 `mp_toc` 仅写入 `/sdcard/mp` 目录，不格式化 SD NAND。虽然平台通用组件 `storage_init()` 会在启动时建立并扫描 `/sdcard/books` 与 `/sdcard/reader` 目录，但阅读器所有书籍、目录、进度、设置、统计、锁屏图、章节索引与时间快照均留在 `/sdcard/mp` 内。
 - **单任务状态所有权**：按键归约、界面状态转移、`mp_store_*` 与 `mp_toc_*` 文件访问、以及 `display_post()` 提交全部归属于 `app` 任务。BLE 宿主回调只向请求队列投递消息或设置标志位。
 - **纯渲染与纯分页解耦**：`mp_ui.c` 仅接收只读的 `mp_ui_state_t` 与帧缓冲，不读取文件系统、时钟或按键；`mp_page.c` 仅做字节测算；`mp_store.c` 不接触界面或蓝牙。
-- **低功耗与深睡架构**：启用 CPU 40 到 240 MHz 动态调频（DFS）、FreeRTOS Tickless Idle 自动轻睡与外部 32.768 kHz 晶振持续走时；锁屏无蓝牙或低电低于 3% 时关闭射频、隔离 SDMMC 与 EPD 引脚、使屏幕进入硬件深睡并调用 `esp_deep_sleep_start()`，长按确认键 `○` 满 2 秒即可恢复现场。
+- **低功耗与深睡架构**：启用 CPU 40 到 240 MHz 动态调频（DFS）、FreeRTOS Tickless Idle 自动轻睡与外部 32.768 kHz 晶振持续走时；锁屏无蓝牙或低电低于 3% 时关闭射频、隔离 SDMMC 与 EPD 引脚、使屏幕进入硬件深睡并调用 `esp_deep_sleep_start()`，长按确认键 `○` 满 1 秒即可恢复现场。
 
 ### 1.3 19 个屏幕与 2 个叠加浮窗
 
@@ -83,16 +83,13 @@
 
 | 顺序 | 调用函数 | 目的与故障隔离规则 |
 |---|---|---|
-| 0 | `mp_app_early_wake_check()` | 最先执行：解除深睡保持与 RTC PAD HOLD；若由插电 EXT1 唤醒直接标定弹窗标志后开机；若由确认键 `○` 唤醒且处于深睡锁屏态，校验持续按住是否满 `MP_WAKE_HOLD_MS`（1,650 ms），未满即松手则直接原样回深睡，防止口袋误触点亮屏幕 |
+| 0 | `mp_app_early_wake_check()` | 最先执行：解除深睡保持与 RTC PAD HOLD；若由插电 EXT1 唤醒直接标定弹窗标志后开机；若由确认键 `○` 唤醒且处于深睡锁屏态，校验持续按住是否满 `MP_WAKE_HOLD_MS`（540 ms，叠加冷启动耗时约 1 秒），未满即松手则直接原样回深睡，防止口袋误触点亮屏幕 |
 | 1 | `mp_settings_defaults()`、`mp_stats_defaults()` | 无条件预设 RAM 默认配置（蓝牙开、锁屏 3 分钟），保证即使后续存储损坏，用户依然有蓝牙通道可用 |
-| 2 | `power_init()` | 初始化 GPIO5 充电中断、加载 `RTC_DATA_ATTR` 电池滤波历史并完成首次去极值 ADC 采样 |
-| 3 | `storage_init()` | 挂载内置 SD NAND 到 `/sdcard`；失败时记录错误并置 `storage_ok=0` 继续启动 |
-| 4 | `mp_store_init()` | 仅当 `storage_ok` 为真时执行，加载 `catalog.bin`、设置与阅读统计 |
-| 5 | `display_init()` | 按复位后 GPIO47 区分 BOE 与 OED 面板并启动显示任务；失败时只令 `display_ready()` 返回假，不阻塞按键与蓝牙 |
-| 6 | `input_init()` | 初始化五颗物理按键与空闲中断唤醒 |
-| 7 | `mp_ble_start()` | **仅在 `mp_settings.ble_enabled` 为真时调用**，关蓝牙配置保持射频彻底断电 |
-| 8 | `esp_pm_configure()` | 外设初始化全部结束后再启用 CPU 40 到 240 MHz DFS 与自动轻睡 |
-| 9 | `mp_app_boot()`、`mp_app_run()` | 依次执行三级时钟恢复（POSIX RTC 优先于 `clock.bin` 优先于默认值）、设置周期页内合并 GC、检查低于 3% 低电门限、探测 AW2023 背光芯片、扫描书库，最后进入永不返回的事件循环 |
+| 2 | Core 0 `storage_init()` + `mp_store_init()` ∥ Core 1 `display_init()` + `power_init()` | 并发冷启动初始化：Core 0 挂载内置 SD NAND（深睡首试跳过冗余放电等待）并加载目录/设置/统计（成功后调用 `mp_app_mark_store_ready()` 避免 `mp_app_boot()` 重复读盘）；Core 1 并行完成 BOE/OED 面板唤醒（深睡复用 `RTC_DATA_ATTR` 面板族短复位提速）与首次去极值 ADC 采样，汇合后零冲突进入外设下一步 |
+| 3 | `input_init()` | 初始化五颗物理按键与空闲中断唤醒 |
+| 4 | `mp_ble_start()` | **仅在 `mp_settings.ble_enabled` 为真时调用**，关蓝牙配置保持射频彻底断电 |
+| 5 | `esp_pm_configure()` | 外设初始化全部结束后再启用 CPU 40 到 240 MHz DFS 与自动轻睡 |
+| 6 | `mp_app_boot()`、`mp_app_run()` | 依次执行三级时钟恢复（POSIX RTC 优先于 `clock.bin` 优先于默认值）、设置周期页内合并 GC、检查低于 3% 低电门限、探测 AW2023 背光芯片（或复用早检结果）、扫描书库，最后进入永不返回的事件循环 |
 
 ---
 

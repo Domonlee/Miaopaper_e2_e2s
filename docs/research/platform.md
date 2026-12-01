@@ -79,7 +79,7 @@
 | **目录与辅助文件并发边界 (`mp_store` 与 `storage`)** | 早期锁屏、字库、设置与目录写缺少统一锁保护；且未隔离 `storage_remount()` | **部分收敛，保留明确边界**：`mp_store.c` 现已将目录、锁屏、字库、进度、设置、统计、时钟快照全路径纳回统一递归互斥量保护并加强 `fsync`；`mp_clock_save()` 与锁屏写走 `.tmp` 与 `.bak` 切换。但 **`mp_settings_save()` 与 `mp_stats_save()` 仍为先 `unlink` 后重建写文件**（含 `fsync`，`mp_store.c:1236,1299`）；`mp_store` 全接口仍返回 `0` 与 `-1` 配 `mp_store_error()` 文本，未抽离 `mp_err_t` 枚举；**系统未实现 `mp_store_sync_close()`**，因此应用层严禁在写期私自调用 `storage_remount()`。 |
 | **字库双真相与渲染关系 (`mp_store`)** | 早期磁盘标记 `s_hdr[5]` 与 `mp_store_font_ok()` 判断偶有分叉 | **契约维持**：固件正文与标题永远依赖 `text` 组件内嵌的 `hz16_gb2312.bin`，不读取 SD 上的 `/sdcard/mp/font.bin`；保留 `0x16..0x18` 上传接口仅用于维持上游网页端兼容。 |
 | **OED (JD79653) 黑屏与 5 s 全刷阻滞 (`e2s_epd` / `display`)** | 早期仅写 `0x13` 缺 5×56 B LUT 使 E2 刷出纯黑屏；`display` 原有 5 s 最小间隔等待与 45 s 空闲全刷会引发按键卡顿或读页突袭刷屏 | **已解决并升级**：`e2s_epd/epd.c` 已注入 OED 5×56 B 波形 LUT 及正确空闲轮询（与 3000 ms BUSY 超时）；`display/display.c` 已取消 5 s 间隔强等与 45 s 空闲后台全刷，改用仅周期计数的页内合并 GC 与无周期唤醒阻塞；新增面板硬件深睡 `epd_deep_sleep()`（BOE `0x10 0x01`，OED `0x41 0x07` + `0x07 0xA5`）并停用未接实物的 `0x40` 温度读取。 |
-| **背光硬件与深睡支持 (`mp_backlight` / `power`)** | 原型阶段不认识 AW2023 背光及未接通 ESP32-S3 深睡 | **已解决（应用编排，组件接口保留桩）**：`mp_backlight.c` 实现 I2C `0x45` 探测与 4 档调光，E2 未检测到芯片即自动隐藏菜单并回收 I2C 总线锁；深睡全流程改由 `mp_app.c` 统一编排进 EXT1（`GPIO8` 按住 2 秒解锁唤醒，结合 `GPIO5` 检测变化）加 SDMMC 引脚浮空隔离。`components/power/power_battery.c:426-434` 中的 `power_enter_deep_sleep()` 接口因冻结契约仍直接返回 `ESP_ERR_NOT_SUPPORTED`。 |
+| **背光硬件与深睡支持 (`mp_backlight` / `power`)** | 原型阶段不认识 AW2023 背光及未接通 ESP32-S3 深睡 | **已解决（应用编排，组件接口保留桩）**：`mp_backlight.c` 实现 I2C `0x45` 探测与 4 档调光，E2 未检测到芯片即自动隐藏菜单并回收 I2C 总线锁；深睡全流程改由 `mp_app.c` 统一编排进 EXT1（`GPIO8` 按住 1 秒解锁唤醒，结合 `GPIO5` 检测变化）加 SDMMC 引脚浮空隔离。`components/power/power_battery.c:426-434` 中的 `power_enter_deep_sleep()` 接口因冻结契约仍直接返回 `ESP_ERR_NOT_SUPPORTED`。 |
 
 ---
 
@@ -134,7 +134,7 @@
 真机深睡不再受限于早期原型状态，已通过如下软硬件协同路径打通并交付使用：
 
 1. 进入深睡前保存时钟快照与阅读进度、刷清锁屏图全刷、关闭 BLE（若开启）、调用 `epd_deep_sleep()` 将屏幕切入物理睡眠并释放 SPI3 使其 6 条显示信号浮空、卸载 SD 卡卷并拉高 `GPIO34` 给 SD NAND 断电且将 SDMMC 6 线设为悬空高阻。
-2. EXT1 唤醒配置：未充电时同时监听 `GPIO8` 与 `GPIO5` 任意高低电平事件，充电状态下仅监听 `GPIO8`，按住 `GPIO8`（`○`）满 `2000 ms` 完成身份解锁判定（`mp_app_early_wake_check()` 在开机最前 1650 ms 窗口检核按键保持时长，短按误触立刻回睡）。
+2. EXT1 唤醒配置：未充电时同时监听 `GPIO8` 与 `GPIO5` 任意高低电平事件，充电状态下仅监听 `GPIO8`，按住 `GPIO8`（`○`）满 1 秒完成身份解锁判定（`mp_app_early_wake_check()` 在开机最前 `540 ms` 窗口检核按键保持时长，短按误触立刻回睡）。
 
 ### 6.3 原厂切换安全约束 (`recovery`)
 

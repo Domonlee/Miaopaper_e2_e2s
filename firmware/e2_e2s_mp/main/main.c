@@ -23,6 +23,9 @@
 #ifdef CONFIG_PM_ENABLE
 #include "esp_pm.h"
 #endif
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "reader_cfg.h"
 
@@ -36,6 +39,23 @@
 #include "mp_store.h"
 
 static const char *TAG = "main";
+
+typedef struct {
+    SemaphoreHandle_t done;
+    int power_rc;
+    int display_rc;
+} boot_par_ctx_t;
+
+/* 并发冷启动初始化任务（运行在 Core 1）：与 Core 0 的 SD 挂载并行完成面板复位与 ADC 首采，
+ * 完成后立即通知主任务并自删释放全部临时栈空间。 */
+static void boot_par_task(void *arg)
+{
+    boot_par_ctx_t *ctx = (boot_par_ctx_t *)arg;
+    ctx->display_rc = display_init();
+    ctx->power_rc = power_init();
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
 
 /* PORT_SPEC §10.2 spells the last step "mp_app_boot(); mp_app_run()";
  * mp_app.h exposes exactly those two (there is no mp_app_start symbol), so
@@ -76,16 +96,20 @@ void app_main(void)
     mp_settings_defaults();
     mp_stats_defaults();
 
-    /* 1) power — the first ADC sample already happens inside power_init()
-     * (power_battery.c:211-213), so it must not be sampled again here. */
-    int rc = power_init();
-    if (rc != 0) {
-        ESP_LOGE(TAG, "power_init: %d (continuing; battery reading invalid)", rc);
+    /* 1) 启动 Core 1 并发执行 display_init + power_init，与 Core 0 的 SD 挂载+加载重迭耗时；
+     *    任一资源分配失败时自动退回同步串行初始化。 */
+    boot_par_ctx_t par = {0};
+    par.done = xSemaphoreCreateBinary();
+    bool par_started = false;
+    if (par.done != NULL) {
+        if (xTaskCreatePinnedToCore(boot_par_task, "boot_par", 4096, &par, 4, NULL, 1) == pdPASS) {
+            par_started = true;
+        }
     }
 
     /* 2) storage — a failure is not fatal (P §11#8): no "please insert card",
      * the app shows the storage error page and keeps keys/BLE/recovery alive. */
-    rc = storage_init();
+    int rc = storage_init();
     uint8_t storage_ok = (rc == ST_OK && storage_sd_ok()) ? 1u : 0u;
     if (!storage_ok) {
         ESP_LOGE(TAG, "storage_init: %d (%s) (continuing without SD)", rc,
@@ -100,6 +124,8 @@ void app_main(void)
             storage_ok = 0;
             ESP_LOGE(TAG, "mp_store_init: %d (%s) (continuing; storage error page)",
                      mrc, mp_store_error());
+        } else {
+            mp_app_mark_store_ready();
         }
     } else {
         ESP_LOGW(TAG, "mp_store_init skipped: no mounted volume");
@@ -108,15 +134,24 @@ void app_main(void)
      * struct (PORT_SPEC §10.1 exception 1). */
     mp_app_state.storage_ok = storage_ok;
 
-    /* 4) display — failure is not fatal; display_ready()==false makes every
-     * display_post() a no-op, and mp_app refuses restore in that state
-     * (PORT_SPEC §0.2 / §8.2). */
-    rc = display_init();
+    /* 4) 等待 Core 1 的 display + power 汇合，确保后续 input_init() 与之零中断服务并发竞争。 */
+    if (par_started) {
+        (void)xSemaphoreTake(par.done, portMAX_DELAY);
+    } else {
+        par.display_rc = display_init();
+        par.power_rc = power_init();
+    }
+    if (par.done != NULL) {
+        vSemaphoreDelete(par.done);
+    }
+    if (par.power_rc != 0) {
+        ESP_LOGE(TAG, "power_init: %d (continuing; battery reading invalid)", par.power_rc);
+    }
     bool ready = display_ready();
-    bool display_ok = (rc == 0) && ready;
+    bool display_ok = (par.display_rc == 0) && ready;
     if (!display_ok) {
         ESP_LOGE(TAG, "display_init: %d (ready=%d) (continuing; panel output off)",
-                 rc, ready ? 1 : 0);
+                 par.display_rc, ready ? 1 : 0);
     }
 
     /* 5) input — 5 keys, 20 ms poll, 1.0 s long press (READER_KEY_LONG_MS). */

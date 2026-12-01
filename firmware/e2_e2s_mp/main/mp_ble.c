@@ -35,9 +35,6 @@
 #ifdef CONFIG_PM_ENABLE
 #include "esp_pm.h"
 #endif
-#if CONFIG_IDF_TARGET_ESP32S3
-#include "esp_phy_init.h"
-#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -67,16 +64,6 @@
  * 数组，不碰 NVS（sdkconfig.defaults + e2s_reader/components/ble/reader_ble.c:48
  * 的同一写法；头文件在 IDF 的私有 include 路径里，所以前置声明）。 */
 void ble_store_config_init(void);
-
-#if CONFIG_IDF_TARGET_ESP32S3
-/* ESP-IDF v6.1.1 在 components/esp_phy/src/phy_init.c 的 esp_phy_modem_deinit()
- * 中仅对 ESP32-C3 调用了 phy_init_flag()，漏掉了同为 SOC_PM_MODEM_RETENTION_BY_BACKUPDMA
- * 且共用相同 phy_wakeup_init() 逻辑的 ESP32-S3：esp_bt_controller_deinit() 切断
- * Modem 电源域后，RF 频率表硬件内存掉电丢失，二次开启时 phy_wakeup_init() 因
- * phy_param[0x120] bit5 未清零而跳过 get_rf_freq_init()，导致 2.4 GHz 射频无输出。
- * 该符号由 esp32s3/libphy.a 导出，这里在控制器完全反初始化后补调清位。 */
-extern void phy_init_flag(void);
-#endif
 
 static const char *TAG = "mp_ble";
 
@@ -124,17 +111,12 @@ _Static_assert(sizeof(mp_ble_req_t) == 2u + MP_BLE_DATA_MAX,
  * 状态
  * ------------------------------------------------------------------ */
 static bool s_started;
+static bool s_stack_inited;
 
 static QueueHandle_t s_req_q;         /* host 任务 -> app 任务（mp_ble_req_t） */
 static SemaphoreHandle_t s_adv_mtx;   /* 串行化 广播 start/stop/set_data */
 static SemaphoreHandle_t s_host_exit_sem; /* 等待 NimBLE host 任务安全退出 */
 static SemaphoreHandle_t s_host_sync_sem; /* 等待 NimBLE host 完成同步与广播拉起 */
-
-#if CONFIG_IDF_TARGET_ESP32S3
-/* 首次启动成功后固定 84 B PHY 数字寄存器备份缓冲，防止控制器 deinit 销毁备份
- *（不影响 esp_bt_power_domain_off() 彻底关闭 Modem 电源域）。 */
-static bool s_phy_retention_pinned;
-#endif
 
 #ifdef CONFIG_PM_ENABLE
 /* 蓝牙启停期间临时锁定 APB 高频并禁止自动轻睡，防止控制器/PHY 初始化中途降频。 */
@@ -304,7 +286,7 @@ static void adv_apply(void)
 
     bool want = s_started && s_adv_wanted && s_synced && !s_connected;
     /* 以协议栈真实广播态为准，避免本地标志失步导致漏启或误判。 */
-    bool active = s_started && s_synced && (ble_gap_adv_active() != 0);
+    bool active = s_stack_inited && s_synced && (ble_gap_adv_active() != 0);
     s_adv_on = active;
 
     if (want && !active) {
@@ -337,6 +319,39 @@ static void adv_apply(void)
     }
 
     xSemaphoreGive(s_adv_mtx);
+}
+
+/* 仅用于应用任务上下文：落实广播，若遇刚断连后的瞬时 EBUSY 则短暂延时重试。 */
+static void adv_apply_with_retry(int max_retries)
+{
+    adv_apply();
+    for (int i = 0; i < max_retries && s_started && s_adv_wanted && s_synced &&
+                    !s_connected && !s_adv_on;
+         i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        adv_apply();
+    }
+}
+
+/* 清零运行态连接/通知/队列缓冲（保留底层协议栈与 GATT 句柄以便运行期快速恢复）。 */
+static void ble_reset_runtime_state(void)
+{
+    s_connected = false;
+    s_adv_on = false;
+    s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_upload = 0;
+    s_adv_data_ms = 0;
+    s_param_req_ms = 0;
+    s_notify_errs = 0;
+    s_batt_sub = 0;
+    s_temp_sub = 0;
+    s_batt_notified = -1;
+    s_batt_notify_ms = 0;
+    s_temp_notified = 0x7FFF;
+    s_temp_notify_ms = 0;
+    if (s_req_q != NULL) {
+        xQueueReset(s_req_q);
+    }
 }
 
 /* 电量/温度变化时刷新广播载荷；force=0 时最多 60 s 一次（§7.6）。 */
@@ -790,6 +805,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
+            if (!s_started) {
+                /* 蓝牙已在逻辑关闭流程中，立即拒绝并发入站连接且不上报状态。 */
+                (void)ble_gap_terminate(event->connect.conn_handle,
+                                        BLE_ERR_REM_USER_CONN_TERM);
+                return 0;
+            }
             s_conn = event->connect.conn_handle;
             s_connected = true;
             /* 连接建立时控制器已停止可连接广播；不改 s_adv_wanted。 */
@@ -804,7 +825,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             notify_app_wake();
         } else {
             ESP_LOGW(TAG, "connect failed status=%d", event->connect.status);
-            adv_apply();
+            if (s_started) {
+                adv_apply();
+            }
         }
         return 0;
 
@@ -824,6 +847,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (s_req_q != NULL) {
             xQueueReset(s_req_q);
         }
+        if (!s_started) {
+            /* 运行期关闭蓝牙期间的断连收尾，不上报旧断开事件，也不重开广播。 */
+            return 0;
+        }
         if (s_conn_cb != NULL) {
             s_conn_cb(0);
         }
@@ -833,7 +860,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
         s_adv_on = false;
-        adv_apply();
+        if (s_started) {
+            adv_apply();
+        }
         return 0;
 
     case BLE_GAP_EVENT_CONN_UPDATE:
@@ -879,8 +908,8 @@ static void on_host_reset(int reason)
     s_batt_notify_ms = 0;
     s_temp_notified = 0x7FFF;
     s_temp_notify_ms = 0;
-    if (s_conn_cb != NULL) {
-        s_conn_cb(0); /* 上传会话要收尾（§7.4） */
+    if (s_started && s_conn_cb != NULL) {
+        s_conn_cb(0); /* 仅在逻辑开启期间收尾上传会话（§7.4） */
     }
 }
 
@@ -908,6 +937,24 @@ static void host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
+/* 停止广播并清除本地状态；可在运行期关闭前后重复调用。 */
+static void adv_force_stop(void)
+{
+    if (s_adv_mtx != NULL &&
+        xSemaphoreTake(s_adv_mtx, pdMS_TO_TICKS(200)) == pdPASS) {
+        if (s_synced && ble_gap_adv_active() != 0) {
+            int rc = ble_gap_adv_stop();
+            if (rc != 0 && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "adv stop rc=%d", rc);
+            }
+        }
+        s_adv_on = false;
+        xSemaphoreGive(s_adv_mtx);
+    } else {
+        s_adv_on = false;
+    }
+}
+
 /* ------------------------------------------------------------------ *
  * 公共 API
  * ------------------------------------------------------------------ */
@@ -920,14 +967,29 @@ int mp_ble_start(void)
     /* PORT_SPEC §10.1 例外 2：整个工程只有这一处读 mp_settings。
      * main.c 已保证 mp_settings_defaults() 先于本函数执行（§6.7）。 */
     s_adv_wanted = mp_settings.ble_enabled ? true : false;
-    s_synced = false;
-    s_connected = false;
-    s_adv_on = false;
-    s_conn = BLE_HS_CONN_HANDLE_NONE;
-    s_upload = 0;
-    s_adv_data_ms = 0;
-    s_param_req_ms = 0;
+    ble_reset_runtime_state();
     adv_payload_build();
+
+    if (s_stack_inited) {
+        /* 协议栈与已校准 PHY 仍常驻，只需激活运行标志并恢复广播。 */
+        ble_pm_lock_acquire();
+        s_started = true;
+        if (!s_synced && s_host_sync_sem != NULL) {
+            if (xSemaphoreTake(s_host_sync_sem, pdMS_TO_TICKS(1500)) != pdPASS) {
+                ESP_LOGW(TAG, "host resync wait timeout");
+            }
+        }
+        if (s_adv_wanted && s_synced && !s_adv_on) {
+            adv_apply_with_retry(3);
+        }
+        ble_pm_lock_release();
+
+        ESP_LOGI(TAG, "resumed: %s, synced=%d, adv %s",
+                 MP_BLE_NAME, s_synced ? 1 : 0, s_adv_on ? "on" : "off");
+        return 0;
+    }
+
+    s_synced = false;
 
     if (s_req_q == NULL) {
         s_req_q = xQueueCreate(MP_BLE_REQ_QUEUE, sizeof(mp_ble_req_t));
@@ -959,16 +1021,6 @@ int mp_ble_start(void)
         return -2;
     }
 
-#if CONFIG_IDF_TARGET_ESP32S3
-    /* 固定 84 B PHY 数字寄存器备份缓冲区：后续 mp_ble_stop() 关 Modem 电源域时
-     * 不会释放备份，二次重启蓝牙时 esp_phy_enable() 既重跑 get_rf_freq_init()
-     * 又完整恢复 21 个 PHY 数字寄存器；不阻碍 Modem 电源域彻底断电省电。 */
-    if (!s_phy_retention_pinned) {
-        esp_phy_modem_init(0);
-        s_phy_retention_pinned = true;
-    }
-#endif
-
     ble_hs_cfg.reset_cb = on_host_reset;
     ble_hs_cfg.sync_cb = on_host_sync;
     /* No_Security：不配对、不绑定、不加密（ble.c:263）。NVS 持久化在
@@ -980,9 +1032,6 @@ int mp_ble_start(void)
 
     if (gatt_register() != 0) {
         (void)nimble_port_deinit();
-#if CONFIG_IDF_TARGET_ESP32S3
-        phy_init_flag();
-#endif
         ble_pm_lock_release();
         return -3;
     }
@@ -1000,6 +1049,7 @@ int mp_ble_start(void)
     /* CONFIG_BT_NIMBLE_NVS_PERSIST=n → 只用 RAM 数组（reader_ble.c:48）。 */
     ble_store_config_init();
 
+    s_stack_inited = true;
     s_started = true;
     nimble_port_freertos_init(host_task);
 
@@ -1007,7 +1057,7 @@ int mp_ble_start(void)
     if (xSemaphoreTake(s_host_sync_sem, pdMS_TO_TICKS(1500)) != pdPASS) {
         ESP_LOGW(TAG, "host sync wait timeout");
     } else if (s_adv_wanted && !s_adv_on) {
-        adv_apply();
+        adv_apply_with_retry(3);
     }
 
     ble_pm_lock_release();
@@ -1023,15 +1073,36 @@ void mp_ble_stop(void)
         return;
     }
 
-    /* 反初始化全程保持稳频且禁轻睡，防止控制器禁用后收尾被打断。 */
+    /* 运行期停用：仅断开连接并停广播，让控制器进入 Modem Sleep，不摧毁 Modem 电源域与 PHY 校准态。 */
     ble_pm_lock_acquire();
 
     s_adv_wanted = false;
-    adv_apply();
+    s_started = false;
+    adv_force_stop();
 
     if (s_connected && s_conn != BLE_HS_CONN_HANDLE_NONE) {
         (void)ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+        for (int i = 0; i < 50 && s_connected; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
+
+    adv_force_stop();
+    ble_reset_runtime_state();
+
+    ble_pm_lock_release();
+    ESP_LOGI(TAG, "ble paused (radio idle)");
+}
+
+void mp_ble_shutdown(void)
+{
+    mp_ble_stop();
+    if (!s_stack_inited) {
+        return;
+    }
+
+    /* 深睡或重启前彻底停止并反初始化 Host 与控制器，全面释放射频与晶振保持锁。 */
+    ble_pm_lock_acquire();
 
     int rc = nimble_port_stop();
     if (rc != 0) {
@@ -1047,40 +1118,21 @@ void mp_ble_stop(void)
         ESP_LOGW(TAG, "nimble_port_deinit: %s", esp_err_to_name(de));
     }
 
-#if CONFIG_IDF_TARGET_ESP32S3
-    /* 控制器反初始化已切断 Modem 电源域，补清 PHY 频率表就绪标志，确保下次
-     * 重新打开蓝牙时 phy_wakeup_init() 重跑 get_rf_freq_init() 重建射频频点表。 */
-    phy_init_flag();
-#endif
-
+    s_stack_inited = false;
     s_started = false;
     s_synced = false;
-    s_connected = false;
-    s_adv_on = false;
-    s_conn = BLE_HS_CONN_HANDLE_NONE;
-    s_upload = 0;
-    s_adv_data_ms = 0;
-    s_param_req_ms = 0;
-    s_notify_errs = 0;
-    s_batt_sub = 0;
-    s_temp_sub = 0;
-    s_batt_notified = -1;
-    s_batt_notify_ms = 0;
-    s_temp_notified = 0x7FFF;
-    s_temp_notify_ms = 0;
+    s_adv_wanted = false;
+    ble_reset_runtime_state();
     s_h_main = 0;
     s_h_rxtx = 0;
     s_h_batt = 0;
     s_h_temp = 0;
-    if (s_req_q != NULL) {
-        xQueueReset(s_req_q);
-    }
     if (s_host_sync_sem != NULL) {
         (void)xSemaphoreTake(s_host_sync_sem, 0);
     }
 
     ble_pm_lock_release();
-    ESP_LOGI(TAG, "ble stack stopped (radio off)");
+    ESP_LOGI(TAG, "ble stack shutdown");
 }
 
 uint8_t mp_ble_running(void)
@@ -1095,7 +1147,11 @@ void mp_ble_adv(uint8_t on)
         s_adv_wanted = want;
     }
     if (s_started) {
-        adv_apply();
+        if (want && s_synced && !s_connected && !s_adv_on) {
+            adv_apply_with_retry(2);
+        } else {
+            adv_apply();
+        }
     }
 }
 

@@ -17,6 +17,9 @@
 /* 初始化并探测 AW2023，有背光则应用开机档位（0..3）。返回 0 成功，-1 无芯片或总线失败。 */
 int mp_backlight_init(uint8_t level);
 
+/* 深睡唤醒早检阶段专用预亮接口：仅探测成功时固化支持标志并点亮，瞬态失败则保留重探机会。 */
+int mp_backlight_prelight(uint8_t level);
+
 /* 当前设备是否探测到 AW2023 背光芯片（true = E2S 有背光，false = E2 无背光）。 */
 bool mp_backlight_supported(void);
 

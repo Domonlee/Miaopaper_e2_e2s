@@ -43,6 +43,18 @@ static const char *TAG = "main";
 static void mp_app_start(void)
 {
     mp_app_boot();  /* catalog view, first frame (scene_commit), display_set_gc() */
+#ifdef CONFIG_PM_ENABLE
+    /* 冷启动全外设初始化与首帧提交完成、进入主循环前再开启 DFS 与自动轻睡，防止唤醒按键期撞上 REJECT 风暴。 */
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 40,
+        .light_sleep_enable = true,
+    };
+    esp_err_t perr = esp_pm_configure(&pm_cfg);
+    if (perr != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure: %s", esp_err_to_name(perr));
+    }
+#endif
     mp_app_run();   /* never returns; BLE drain + keys + 1 Hz tick live inside */
 }
 
@@ -122,19 +134,6 @@ void app_main(void)
     } else {
         ESP_LOGI(TAG, "ble disabled by settings; radio stays off");
     }
-
-#ifdef CONFIG_PM_ENABLE
-    /* 所有外设初始化完成后再开启 DFS 与自动轻睡，防止冷启动挂载与探测被打断 */
-    esp_pm_config_t pm_cfg = {
-        .max_freq_mhz = 240,
-        .min_freq_mhz = 40,
-        .light_sleep_enable = true,
-    };
-    esp_err_t perr = esp_pm_configure(&pm_cfg);
-    if (perr != ESP_OK) {
-        ESP_LOGW(TAG, "esp_pm_configure: %s", esp_err_to_name(perr));
-    }
-#endif
 
     ESP_LOGI(TAG, "init done: storage=%u display=%u free_heap=%u",
              (unsigned)storage_ok, display_ok ? 1u : 0u,

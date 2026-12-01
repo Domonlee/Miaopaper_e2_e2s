@@ -26,6 +26,10 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "sdkconfig.h"
+#ifdef CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -80,9 +84,34 @@ static SemaphoreHandle_t s_lock;  /* 保护 s_queue/s_count/计数 */
 static SemaphoreHandle_t s_sem;   /* 计数 = 队列长度,供 input_get 阻塞 */
 static SemaphoreHandle_t s_irq_sem; /* 空闲等待按键按下沿的硬件中断信号量 */
 static key_state_t s_keys[KEY_COUNT];
+static volatile uint8_t s_stable_mask; /* 已去抖确认的按键按下位掩码（第 i 位对应 key_id_t i） */
 static bool s_inited;
 static bool s_irq_ok;
 static void (*s_wake_cb)(void);
+#ifdef CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_pm_nosleep;
+static bool s_pm_held;
+#endif
+
+/* 仅在 input_init（任务创建前）与单实例 input_task 中成对管理防轻睡锁。 */
+static void input_pm_set(bool hold)
+{
+#ifdef CONFIG_PM_ENABLE
+    if (!s_pm_nosleep) {
+        return;
+    }
+    if (hold && !s_pm_held) {
+        if (esp_pm_lock_acquire(s_pm_nosleep) == ESP_OK) {
+            s_pm_held = true;
+        }
+    } else if (!hold && s_pm_held) {
+        (void)esp_pm_lock_release(s_pm_nosleep);
+        s_pm_held = false;
+    }
+#else
+    (void)hold;
+#endif
+}
 
 void input_set_wake_cb(void (*cb)(void))
 {
@@ -246,6 +275,7 @@ static void keys_scan(uint64_t now)
         if (k->same >= INPUT_DEBOUNCE_SAMPLES && k->stable != k->raw) {
             k->stable = k->raw;
             if (k->stable) {
+                s_stable_mask |= (uint8_t)(1u << (unsigned)i);
                 k->press_ms = now;
                 k->long_sent = false;
                 /* REPEAT 的计时基准在发 LONG 时设置:这样首个 REPEAT 一定在
@@ -253,10 +283,13 @@ static void keys_scan(uint64_t now)
                 k->repeat_ms = 0;
                 ev.type = KEY_EV_DOWN;
                 q_push(&ev);
-            } else if (!k->long_sent) {
-                ev.type = KEY_EV_CLICK;
-                ev.held_ms = (uint32_t)(now - k->press_ms);
-                q_push(&ev);
+            } else {
+                s_stable_mask &= (uint8_t)~(1u << (unsigned)i);
+                if (!k->long_sent) {
+                    ev.type = KEY_EV_CLICK;
+                    ev.held_ms = (uint32_t)(now - k->press_ms);
+                    q_push(&ev);
+                }
             }
             /* 长按后松开不发 CLICK(§7.2:只有“松开且 <800 ms”才是 CLICK)。 */
         }
@@ -303,23 +336,37 @@ static void input_task(void *arg)
 
     for (;;) {
         keys_scan(rc_now_ms());
-        if (s_irq_ok && s_irq_sem && keys_all_idle()) {
-            /* 全部按键均已松开且去抖稳定：切入低电平中断+轻睡唤醒，0 轮询待机。 */
-            (void)xSemaphoreTake(s_irq_sem, 0);
-            bool any_low = false;
-            for (int i = 0; i < KEY_COUNT; i++) {
-                (void)gpio_intr_enable((gpio_num_t)s_pins[i]);
-                if (gpio_get_level(s_pins[i]) == 0) {
-                    any_low = true;
+        if (keys_all_idle()) {
+            if (s_irq_ok && s_irq_sem) {
+                /* 全部按键均已松开且去抖稳定：切入低电平中断+轻睡唤醒，0 轮询待机。 */
+                (void)xSemaphoreTake(s_irq_sem, 0);
+                bool any_low = false;
+                for (int i = 0; i < KEY_COUNT; i++) {
+                    (void)gpio_wakeup_enable((gpio_num_t)s_pins[i],
+                                             GPIO_INTR_LOW_LEVEL);
+                    (void)gpio_intr_enable((gpio_num_t)s_pins[i]);
+                    if (gpio_get_level(s_pins[i]) == 0) {
+                        any_low = true;
+                    }
                 }
-            }
-            if (!any_low) {
-                (void)xSemaphoreTake(s_irq_sem, portMAX_DELAY);
-            }
-            for (int i = 0; i < KEY_COUNT; i++) {
-                (void)gpio_intr_disable((gpio_num_t)s_pins[i]);
+                if (!any_low) {
+                    /* 所有键已确认高电平并装填唤醒源：释放防轻睡锁，允许芯片进入轻睡。 */
+                    input_pm_set(false);
+                    (void)xSemaphoreTake(s_irq_sem, portMAX_DELAY);
+                }
+                /* 任一键触发低电平唤醒后立即持锁并禁用全部按键轻睡唤醒，杜绝按住期间 REJECT 风暴。 */
+                input_pm_set(true);
+                for (int i = 0; i < KEY_COUNT; i++) {
+                    (void)gpio_intr_disable((gpio_num_t)s_pins[i]);
+                    (void)gpio_wakeup_disable((gpio_num_t)s_pins[i]);
+                }
+            } else {
+                input_pm_set(false);
+                vTaskDelay(pdMS_TO_TICKS(INPUT_POLL_MS));
             }
         } else {
+            /* 按键按下或去抖进行中：持续持有防轻睡锁，确保 20 ms 轮询与长按计时准确无卡顿。 */
+            input_pm_set(true);
             vTaskDelay(pdMS_TO_TICKS(INPUT_POLL_MS));
         }
     }
@@ -371,7 +418,7 @@ int input_init(void)
         return -1;
     }
 
-    /* 安装 GPIO 中断与轻睡硬件唤醒；失败时自动退化为 20 ms 轮询。 */
+    /* 安装 GPIO 中断与轻睡硬件唤醒；探测完成后先关闭单脚唤醒，仅在全部松开进入空闲待机前按需开启。 */
     s_irq_ok = false;
     if (s_irq_sem) {
         esp_err_t ierr = gpio_install_isr_service(0);
@@ -386,6 +433,9 @@ int input_init(void)
                     break;
                 }
             }
+            for (int i = 0; i < KEY_COUNT; i++) {
+                (void)gpio_wakeup_disable((gpio_num_t)s_pins[i]);
+            }
             if (irq_all && esp_sleep_enable_gpio_wakeup() == ESP_OK) {
                 s_irq_ok = true;
             } else {
@@ -397,7 +447,15 @@ int input_init(void)
         }
     }
 
+#ifdef CONFIG_PM_ENABLE
+    if (!s_pm_nosleep) {
+        (void)esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "keys", &s_pm_nosleep);
+    }
+    s_pm_held = false;
+#endif
+
     /* 以当前电平做初始状态:上电时已按住的键不会产生一次假按下沿。 */
+    uint8_t init_mask = 0;
     for (int i = 0; i < KEY_COUNT; i++) {
         key_state_t *k = &s_keys[i];
         k->gpio = s_pins[i];
@@ -408,6 +466,13 @@ int input_init(void)
         k->repeat_ms = 0;
         /* 若上电即按住（如深睡长按唤醒），本次按住视为已消费，松手时不补发 CLICK/LONG。 */
         k->long_sent = k->stable;
+        if (k->stable) {
+            init_mask |= (uint8_t)(1u << (unsigned)i);
+        }
+    }
+    s_stable_mask = init_mask;
+    if (init_mask != 0u) {
+        input_pm_set(true);
     }
     s_count = 0;
     s_dropped = 0;
@@ -417,8 +482,13 @@ int input_init(void)
                                             INPUT_TASK_PRIO, NULL, INPUT_TASK_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "failed to create keys task");
+        input_pm_set(false);
         vSemaphoreDelete(s_lock);
         vSemaphoreDelete(s_sem);
+        if (s_irq_sem) {
+            vSemaphoreDelete(s_irq_sem);
+            s_irq_sem = NULL;
+        }
         s_lock = NULL;
         s_sem = NULL;
         return -1;
@@ -473,6 +543,14 @@ uint32_t input_mask(void)
         }
     }
     return mask;
+}
+
+bool input_key_held(key_id_t id)
+{
+    if (!s_inited || id < 0 || id >= KEY_COUNT) {
+        return false;
+    }
+    return (s_stable_mask & (1u << (unsigned)id)) != 0u;
 }
 
 uint32_t input_dropped(void)

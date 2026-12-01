@@ -23,6 +23,7 @@
 #include "board.h"
 #include "bootloader_common.h"
 #include "display.h"
+#include "driver/gpio.h"
 #include "esp_app_format.h"
 #include "esp_flash_partitions.h"
 #include "esp_image_format.h"
@@ -30,6 +31,7 @@
 #include "esp_sleep.h"
 #include "input.h"
 #include "mp_app.h"
+#include "mp_backlight.h"
 #include "mp_ble.h"
 #include "mp_ota.h"
 #include "mp_store.h"
@@ -2563,6 +2565,201 @@ static void test_t19_read_direction_portrait_and_rotation(void)
 }
 
 /* ------------------------------------------------------------------ *
+ * T20：浅锁屏/深睡锁屏按住 ○ 键满 2 秒即刻唤醒亮屏（无需松手）与边界防御
+ * ------------------------------------------------------------------ */
+static void t20_step1_lock_deep_sleep_with_bl(const char *rtc_file)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    mp_app_boot();
+
+    /* 设置为背光 2 档并持久化到 SD 后，关闭蓝牙手动长按 ○ 锁屏 */
+    mp_settings.backlight_level = 2;
+    CHECK(mp_settings_save() == 0);
+    (void)mp_backlight_set(2);
+    mp_settings.ble_enabled = 0;
+    mp_ble_stop();
+
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    CHECK(sim_hal_backlight_is_suspended());
+
+    /* 等待超 10 秒进入锁屏深睡并保存跨深睡 RTC 段 */
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(MP_LOCK_SLEEP_GRACE_MS + 2000u, 500u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK(sim_hal_rtc_save(rtc_file) == 0);
+    sim_hal_shutdown();
+}
+
+static void t20_step2a_short_hold_keeps_bl_off(const char *rtc_file)
+{
+    /* 短按误触 1000 ms（< MP_WAKE_HOLD_MS）：直接回到深睡且背光保持熄灭 */
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(1000u);
+
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        mp_app_early_wake_check();
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK_EQ_U(sim_hal_backlight_set_calls(), 0u);
+    sim_hal_shutdown();
+}
+
+static void t20_step2b_long_hold_prelights_bl_before_release(const char *rtc_file)
+{
+    /* 持续按住 ○ 3000 ms（> MP_WAKE_HOLD_MS）：early_wake_check 返回瞬间尚未松手也不等 boot，
+     * 背光应已立即点亮到 2 档！ */
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(3000u);
+
+    mp_app_early_wake_check();
+    /* 关键断言：尚未松手（GPIO8 仍为 0），也尚未跑 mp_app_boot()，背光已立刻亮起 */
+    CHECK_EQ_U(gpio_get_level(BOARD_KEY_OK_GPIO), 0);
+    CHECK(!sim_hal_backlight_is_suspended());
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+
+    mp_app_boot();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK(!sim_hal_backlight_is_suspended());
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    sim_hal_shutdown();
+}
+
+static void t20_step3_zero_bl_deep_sleep(const char *rtc_file)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    mp_app_boot();
+
+    /* 背光为 0 档（关闭）并持久化到 SD 后进深睡保存 RTC 段 */
+    mp_settings.backlight_level = 0;
+    CHECK(mp_settings_save() == 0);
+    (void)mp_backlight_set(0);
+    mp_settings.ble_enabled = 0;
+    mp_ble_stop();
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(MP_LOCK_SLEEP_GRACE_MS + 2000u, 500u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK(sim_hal_rtc_save(rtc_file) == 0);
+    sim_hal_shutdown();
+}
+
+static void t20_step4_zero_bl_wake_stays_off(const char *rtc_file)
+{
+    /* 背光原本为 0 档时，深睡长按唤醒不得误亮背光 */
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(3000u);
+
+    mp_app_early_wake_check();
+    CHECK(sim_hal_backlight_hw_level() == 0u);
+    CHECK_EQ_U(sim_hal_backlight_set_calls(), 0u);
+    sim_hal_shutdown();
+}
+
+static void test_t20_hold_ok_2s_immediate_wake_and_prelight(void)
+{
+    /* 1) 浅锁屏：按住 ○ 到 1950 ms 仍锁屏熄灯；满 2000 ms（GPIO8 仍低未松手）即刻解锁亮背光；
+     *    之后松手不误触发点击切换页面。 */
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    mp_app_boot();
+
+    mp_settings.backlight_level = 2;
+    (void)mp_backlight_set(2);
+    mp_settings.lock_display = MP_LOCK_DISP_STATS;
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    CHECK(sim_hal_backlight_is_suspended());
+
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0);
+    mp_app_key(KEY_OK, KEY_EV_DOWN, now32());
+    uint32_t elapsed = 0;
+    bool long_sent = false;
+    while (elapsed < 1950u) {
+        uint32_t step = 1950u - elapsed;
+        if (step > 50u) {
+            step = 50u;
+        }
+        sim_hal_advance_ms(step);
+        elapsed += step;
+        if (!long_sent && elapsed >= MP_LONG_MS) {
+            long_sent = true;
+            mp_app_key(KEY_OK, KEY_EV_LONG, now32());
+        }
+        tick_now();
+    }
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    CHECK(sim_hal_backlight_is_suspended());
+
+    /* 再按 50 ms 达到精确 2000 ms（不松手）：立刻回到 CLOCK 且背光亮至 2 档 */
+    sim_hal_advance_ms(50u);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK(!sim_hal_backlight_is_suspended());
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+
+    /* 松手释放（GPIO8 回高，且长按超过 800 ms 不再发 CLICK），不应误入 SELECT */
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_advance_ms(100u);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+
+    /* 2) 浅锁屏临近深睡边界（最后 60 ms 去抖窗口按下 ○ 尚未出 KEY_EV_DOWN）：不得误进深睡 */
+    mp_settings.ble_enabled = 0;
+    mp_ble_stop();
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+
+    sim_hal_arm_trap(false);
+    advance_ticks(MP_LOCK_SLEEP_GRACE_MS - 10u, 200u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 0); /* 仅拉低引脚，模拟尚未过 60 ms 去抖窗口 */
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(100u, 20u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_NONE);
+    sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_shutdown();
+
+    /* 3) 深睡唤醒：短按拒醒保持关灯 + 按满 2 秒立刻预亮背光 + 0 档不误亮 */
+    const char *rtc_bl2 = "./t20_rtc_bl2.bin";
+    const char *rtc_bl0 = "./t20_rtc_bl0.bin";
+    CHECK(run_child_step(t20_step1_lock_deep_sleep_with_bl, rtc_bl2) == 0);
+    CHECK(run_child_step(t20_step2a_short_hold_keeps_bl_off, rtc_bl2) == 0);
+    CHECK(run_child_step(t20_step2b_long_hold_prelights_bl_before_release, rtc_bl2) == 0);
+    CHECK(run_child_step(t20_step3_zero_bl_deep_sleep, rtc_bl0) == 0);
+    CHECK(run_child_step(t20_step4_zero_bl_wake_stays_off, rtc_bl0) == 0);
+}
+
+/* ------------------------------------------------------------------ *
  * 测试运行器（每项在独立 fork 子进程与独立临时目录中执行）
  * ------------------------------------------------------------------ */
 typedef struct {
@@ -2594,6 +2791,7 @@ static const fw_test_t k_tests[] = {
     { "T17",  "屏幕周期页内合并 GC / 微调页暂缓全刷 / 关闭空闲突袭",     test_t17_display_gc_policy_and_interactive_defer },
     { "T18",  "蓝牙关闭重开 / 连接态关栈清残留 / 启动失败状态回退",      test_t18_ble_toggle_restart_and_error_rollback },
     { "T19",  "阅读方向（横屏/竖屏）设置与顺时针 90 度旋转排版/分页/持久化", test_t19_read_direction_portrait_and_rotation },
+    { "T20",  "浅锁屏/深睡按住 ○ 2 秒即刻唤醒预亮背光与边界防误睡",      test_t20_hold_ok_2s_immediate_wake_and_prelight },
 };
 
 int main(int argc, char **argv)

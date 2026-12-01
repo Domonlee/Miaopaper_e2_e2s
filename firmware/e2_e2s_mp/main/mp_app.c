@@ -160,7 +160,7 @@ static uint32_t s_stats_last_save_ms;
 static TaskHandle_t s_app_task;
 
 /* 跨深睡保持状态：保存在 RTC 慢速内存（重启清零、深睡保留）。 */
-#define MP_RTC_MAGIC 0x4D505332u
+#define MP_RTC_MAGIC 0x4D505333u
 RTC_DATA_ATTR static struct {
     uint32_t magic;
     uint8_t deep_locked;       /* 1 = 由锁屏进入深睡，醒来按需回原画面 */
@@ -168,7 +168,8 @@ RTC_DATA_ATTR static struct {
     uint16_t book_idx;
     uint8_t time_synced;       /* 1 = POSIX RTC 已初始化，可跨深睡连续走时 */
     uint8_t clock_calibrated;  /* 1 = 时间曾对时/恢复过，允许落盘 clock.bin */
-    uint16_t rsv;
+    uint8_t has_backlight;     /* 1 = E2S 探测到 AW2023 背光芯片，深睡满 2 秒立刻预亮 */
+    uint8_t backlight_level;   /* 进深睡前保存的背光档位（0..3） */
     uint32_t char_pos;
 } s_rtc;
 static uint8_t s_woke_unlock;  /* 本次冷启动是否通过长按 ○ 从锁屏深睡成功唤醒 */
@@ -406,6 +407,10 @@ void mp_app_early_wake_check(void)
         if (elapsed >= MP_WAKE_HOLD_MS) {
             s_woke_unlock = 1;
             s_rtc.deep_locked = 0;
+            /* 满 2 秒放行瞬间即刻点亮背光（无需等 SD/显示初始化），告知用户已唤醒可松手。 */
+            if (s_rtc.has_backlight && s_rtc.backlight_level > 0u) {
+                (void)mp_backlight_init(s_rtc.backlight_level);
+            }
             return;
         }
 
@@ -2188,6 +2193,10 @@ static void unlock(uint32_t now)
     mp_app_state.lock_prompt = 0;
     mp_app_state.lock_prompt_until_ms = 0;
     mp_app_state.pending_ok = 0;
+    /* 满 2 秒解锁瞬间先恢复背光再读盘刷屏，零延迟反馈已唤醒可松手。 */
+    if (mp_app_state.has_backlight) {
+        (void)mp_backlight_set(mp_settings.backlight_level);
+    }
     if (mp_app_state.locked_from_read && mp_app_state.book_open) {
         mp_app_state.screen = MP_SCREEN_READ;
         mp_page_hist_reset();         /* §4.5：解锁回阅读要清历史 */
@@ -2204,9 +2213,6 @@ static void unlock(uint32_t now)
     mp_app_state.locked_from_read = 0;
     mp_app_state.last_input_ms = now;
     read_time_flush(now);
-    if (mp_app_state.has_backlight) {
-        (void)mp_backlight_set(mp_settings.backlight_level);
-    }
 }
 
 /* ------------------------------------------------------------------ *
@@ -4421,6 +4427,7 @@ static uint8_t lock_deep_sleep_due(uint32_t now)
 {
     if (mp_app_state.screen != MP_SCREEN_LOCK || mp_app_state.lock_prompt ||
         mp_app_state.charge_popup || s_lock_ok_down ||
+        (input_mask() & (1u << BOARD_KEY_OK_GPIO)) != 0u ||
         mp_app_state.uploading || mp_app_state.debug_mode ||
         mp_settings.ble_enabled || mp_ble_running() || mp_ble_connected()) {
         return 0;
@@ -4444,6 +4451,8 @@ static void __attribute__((noreturn)) lock_deep_sleep_enter(void)
     s_rtc.deep_locked = 1;
     s_rtc.locked_from_read = mp_app_state.locked_from_read;
     s_rtc.book_idx = mp_app_state.book_idx;
+    s_rtc.has_backlight = mp_app_state.has_backlight;
+    s_rtc.backlight_level = mp_settings.backlight_level;
     s_rtc.char_pos = mp_app_state.char_pos;
 
     mp_ble_stop();
@@ -4529,7 +4538,7 @@ static void poll_lock_unlock(uint32_t now)
         s_lock_ok_down = 0;
         return;
     }
-    if ((input_mask() & (1u << BOARD_KEY_OK_GPIO)) == 0u) {
+    if (!input_key_held(MP_KEY_OK)) {
         s_lock_ok_down = 0;
         lock_show_prompt(now);
         return;
@@ -4810,7 +4819,9 @@ void mp_app_boot(void)
     mp_ble_set_time_cb(on_ble_time);
     mp_ble_set_conn_cb(on_ble_conn);
 
-    power_sample();                   /* 首帧就要有电量 */
+    if (!pw()->valid) {
+        power_sample();               /* power_init 已完成首采时直接复用，立省 120 ms 冷启动耗时 */
+    }
     const power_status_t *p = pw();
     s_last_charging = p->charging ? 1u : 0u;
     if (low_batt_triggered(p)) {
@@ -4948,8 +4959,11 @@ static uint32_t app_next_wait_ms(uint32_t now)
             min_wait_until(&wait, now, d);
         }
     }
-    if (mp_app_state.screen == MP_SCREEN_LOCK && s_lock_ok_down && wait > 50u) {
-        wait = 50u;
+    if (mp_app_state.screen == MP_SCREEN_LOCK && s_lock_ok_down) {
+        min_wait_until(&wait, now, s_lock_ok_down_ms + MP_LOCK_UNLOCK_MS);
+        if (wait > 40u) {
+            wait = 40u;
+        }
     }
     if (mp_app_state.screen == MP_SCREEN_LOCK && !mp_app_state.lock_prompt &&
         !mp_app_state.charge_popup && !s_lock_ok_down &&

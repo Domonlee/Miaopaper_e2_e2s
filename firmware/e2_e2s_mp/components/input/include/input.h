@@ -40,6 +40,8 @@ bool input_get(key_event_t *ev, uint32_t timeout_ms);
 
 /* Bitmask of currently held keys (diagnostics / INFO / BLE STATUS). */
 uint32_t input_mask(void);
+/* 查询指定按键经过去抖确认后是否仍处于按住状态（抗机械触点瞬态弹跳）。 */
+bool input_key_held(key_id_t id);
 uint32_t input_dropped(void);        /* page events dropped only */
 uint32_t input_lost_critical(void);  /* non-page events dropped; should be 0 */
 

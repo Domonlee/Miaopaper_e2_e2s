@@ -1248,6 +1248,17 @@ uint32_t input_mask(void)
     }
     return mask;
 }
+bool input_key_held(key_id_t id)
+{
+    static const int pins[KEY_COUNT] = {
+        BOARD_KEY_PREV_GPIO, BOARD_KEY_NEXT_GPIO, BOARD_KEY_MENU_GPIO,
+        BOARD_KEY_OK_GPIO,   BOARD_KEY_FUNC_GPIO,
+    };
+    if (id < 0 || id >= KEY_COUNT) {
+        return false;
+    }
+    return gpio_get_level(pins[id]) == 0;
+}
 uint32_t input_dropped(void) { return 0; }
 uint32_t input_lost_critical(void) { return 0; }
 void input_inject(key_id_t id) { (void)id; }

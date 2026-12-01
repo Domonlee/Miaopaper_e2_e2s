@@ -1,286 +1,148 @@
-# E2 1.3.759 与 E2S 1.3.739 固件差异
+# Paperang E2 1.3.759 与 E2S 1.3.739 固件逆向对比
 
-> 2026-11-26。对象是两个 **app-only** 镜像；没有 E2 真机，未运行任何一侧。
-> 结论按【观测】（直接字节/字符串/指令）、【推断】（由观测推出，未运行）、
-> 【未知】三级标注。
+> 样本说明：本对比于 `2026-11-26` 基于两个 App-only 升级包完成，采用全静态段切分与指令反汇编分析，没有使用 E2 真机实跑原厂二进制。文中所指的 `downloads/` 原厂镜像、`tools/fw_ext/` 反汇编导出与 `firmware/e2s_re/` 仅存在于原始分析工作区，不随公开仓库分发。文中按观测（直接字节、字符串或指令证据）、推断与未知区分可信度。
 
-## 0. 结论
+## 1. 核心对比结论
 
-E2 固件 ≈ E2S 固件去掉三块源码：
+在软件功能与硬件驱动层面，Paperang E2 `1.3.759` 固件等同于 E2S `1.3.739` 固件移除以下三个硬件模块：
 
-- `components/backlight/aw2023.c`
-- `components/backlight/backlight_ctrl.c` —— 背光
-- `components/headphone/headphone_check.c` —— 耳机插入检测 + USB-C CC1/CC2 ADC 采样
+- `components/backlight/aw2023.c` 与 `components/backlight/backlight_ctrl.c`（背光驱动芯片与控制逻辑）
+- `components/headphone/headphone_check.c`（耳机插入检测与 USB-C CC1、CC2 的 ADC2 采样）
 
-以及它们绑定的：
+上述模块移除后，对应的界面设置项 `gui_page_set_backlight`（**阅读灯光**）、NVS 键 `BLBri`、产测任务 `ft_backlight_test_task`、`ft_headphone_test_task` 以及 E2S 多出的两段总计 21,124 B 内嵌 Opus 音频一并从 E2 固件中消失（这部分音频占据了两版本 DROM 体积差异的 91.4%）。
 
-- 设置页 `gui_page_set_backlight`（“阅读灯光”）
-- NVS 键 `BLBri`
-- 产测任务 `ft_backlight_test_task` / `ft_headphone_test_task`
-- E2S 多两段内嵌 Opus 音频（合计 21,124 B，占 DROM 差的 91%）
+除此之外，其余所有外设层与系统配置在两侧原厂固件中保持一致：电子纸引脚与 720 B LUT 波形表、五枚按键 GPIO、GPIO5 充电检测中断、电池 ADC、ES8311 与 I2S 音频、SDMMC 与 FATFS、Wi-Fi 与 BLE、RTC 以及 LVGL 字体结构。E2 `1.3.759` 另携带略新的 `i2c_bus` 引用计数封装与 TTF MD5 调试日志，属于软件小版本代差而非硬件差异。
 
-其余硬件配置在固件层一致：EPD 引脚/LUT、按键、GPIO5 充电检测、电池 ADC、
-ES8311/I2S、SD/FATFS、Wi-Fi/BLE、RTC、LVGL 字体。
+**后续 E2 黑屏排障补充结论**：虽然 E2 与 E2S 原厂二进制包含完全一致的 EPD 驱动和 720 B LUT，但市面 E2 实机普遍搭载 OED（JD79653）面板。`miaopaper_e2_e2s` 早期移植参考的 `badapple` OED 分支遗漏了首字节 `0x01` 和 `0x21` 表，导致用户刷入 E2 后黑屏。在 `v1.2.1` 中通过重新核对这两版原厂反汇编与 DROM，确认并补全了 OED 的 5 张 56 B 完整 LUT（`0x20`、`0x21`、`0x24`、`0x22`、`0x23`）、逐字节传输 `wdata_each()`、仅写入 `0x13` 以及 BUSY_N 低电平为忙的严格空闲等待序列，彻底解决了 E2 黑屏问题，现由本机测试 `sim_epd_regress` 的 6 个用例永久守护。
 
-E2 还带一条更新的通用代码线（i2c_bus deinit/refcount、TTF/数据同步 MD5 日志），
-E2S 带旧线（`i2c_master_cmd_begin_with_conf`、`fs_*` 调试日志）。这部分是软件代差，
-不是硬件差异。
+## 2. 样本基础参数
 
-## 1. 样本
-
-| 项 | E2 | E2S |
+| 对比字段 | Paperang E2 (`1.3.759`) | Paperang E2S (`1.3.739`) |
 |---|---|---|
-| 文件 | `downloads/paperang_e2-v1_3_759_13a9f.bin` | `downloads/paperang_e2s-v1_3_739_e5938.bin` |
-| 来源 | 原厂 OTA 接口，按 E2 SN 查询（SN 不记录） | 原厂 OTA 接口按本机 SN 查询；与设备 dump `ota_1` 逐字节一致 |
-| 大小 | 1,998,128 B (0x1E7D30) | 2,026,352 B (0x1EEB70) |
-| MD5 | `38c8048da8cedd5bc337e963f35a9041` | `df6d2323da289a4f4d6b8db277fb33ed` |
-| SHA-256 | `44c3307331ef25f5428a07b5c08d81d5a246b92e7c26031fab485f4f9a97eb53` | `162e7c552254726f6e231888bd1d0ba09007ced7cc1b83f2276641b225db740e` |
-| app 版本字段 | `d3258bdec-dirty` | `c6b2d574b-dirty` |
-| 用户可见版本 | **1.3.759** @0x3C163DCC | **1.3.739** @0x3C163DCC |
-| project | `paperang_e2` | `paperang_e2` |
-| 构建时间 | `Oct 25 2023 10:12:10` | `Oct 26 2023 09:54:47` |
-| ELF SHA-256 | `0ee25e0963629d6217a1d6a10ff5a4c6c502e62de77f014839cd64ae23088a0d` | `ebf8355f4faf9c9affc4f9ad68cc7c038566ab2a75f5e392dee175e7682b20ee` |
-| 尾部 | pad 15 B + checksum 0xE1 @0x1E7D0F + SHA @0x1E7D10 | pad 11 B + checksum 0xF2 @0x1EEB4F + SHA @0x1EEB50 |
+| 本地镜像路径 | `downloads/paperang_e2-v1_3_759_13a9f.bin` | `downloads/paperang_e2s-v1_3_739_e5938.bin` |
+| 获取与核对依据 | 原厂 OTA 接口按 E2 序列号查询 | 原厂 OTA 接口查询，前 `0x1EEB44` B 与设备 `ota_1` 读取逐字节相同 |
+| 文件体积 | 1,998,128 B (`0x1E7D30`) | 2,026,352 B (`0x1EEB70`) |
+| 文件 MD5 | `38c8048da8cedd5bc337e963f35a9041` | `df6d2323da289a4f4d6b8db277fb33ed` |
+| 文件 SHA-256 | `44c3307331ef25f5428a07b5c08d81d5a246b92e7c26031fab485f4f9a97eb53` | `162e7c552254726f6e231888bd1d0ba09007ced7cc1b83f2276641b225db740e` |
+| App 描述版本号 | `d3258bdec-dirty` | `c6b2d574b-dirty` |
+| 屏幕显示版本号 | `1.3.759` (`@0x3C163DCC`) | `1.3.739` (`@0x3C163DCC`) |
+| `project_name` | `paperang_e2` | `paperang_e2` |
+| 构建时间戳 | `Oct 25 2023 10:12:10` | `Oct 26 2023 09:54:47` |
+| App ELF SHA-256 | `0ee25e0963629d6217a1d6a10ff5a4c6c502e62de77f014839cd64ae23088a0d` | `ebf8355f4faf9c9affc4f9ad68cc7c038566ab2a75f5e392dee175e7682b20ee` |
+| 镜像尾部校验 | 15 B 对齐填充 + 校验和 `0xE1` + SHA-256 | 11 B 对齐填充 + 校验和 `0xF2` + SHA-256 |
 
-两包的 ESP 段校验（0xEF 起逐字节 XOR）与尾部 SHA-256 均已复核通过；
-E2S 包与设备 `ota_1` 的前 0x1EEB44 字节逐字节相同。
+## 3. 逐项静态对比结果
 
-## 2. 方法
+### 3.1 能力分布总览（均为静态观测）
 
-1. 解析 ESP app 段表，按加载地址切出 DROM/DRAM/IRAM/IROM/RTC；
-2. 从两个镜像抽 NUL 结尾的可打印字符串（ASCII + UTF-8），做集合差；
-3. 用 `firmware/e2s_re` 已有的 `tools/fw_ext/app_func_map.json` +
-   `func_lits_raw.json` 把 E2S 字符串归属到源文件，检查 E2 是否还引用同一字符串；
-4. 对 EPD GPIO 初始化、充电检测中断两个函数做 objdump 逐指令比对；
-5. 只做静态分析，不运行、不写设备。
+| 能力或特征 | E2 (`1.3.759`) | E2S (`1.3.739`) |
+|---|---|---|
+| AW2023 背光驱动与控制层 | 无 | 有 |
+| 耳机插入检测与 USB-C CC1/CC2 ADC2 采样 | 无 | 有 |
+| 背光与耳机产测任务 | 无 | 有 |
+| 设置页 **阅读灯光** 与 NVS `BLBri` | 无 | 有 |
+| 内嵌 Opus 音频资源 | 1 段，14,321 B | 3 段，35,445 B |
+| PM 锁成功与清理 (`clean`) 日志 | 无 | 有 |
+| `i2c_bus` 驱动封装 | 新线（`deinit` 与引用计数） | 旧线（`_with_conf` 封装） |
+| TTF 与数据同步 MD5 日志 | 有 | 无 |
+| `fs_*` 文件系统封装信息日志 | 无 | 有 |
+| EPD、LUT、按键、GPIO5 充电、电池 ADC、ES8311、SD、Wi-Fi、BLE、RTC、字体 | 完全一致 | 完全一致 |
 
-复现：`python3 tools/e2_e2s_diff.py`（见 §7）。
+### 3.2 耳机与 USB-C CC 检测
 
-## 3. 差异清单
+E2S 拥有 `./components/headphone/headphone_check.c` 源文件与对应调试日志（`headphone_insert_detect`、`cc1 cc2 voltage`、`PULLUP cc1 cc2 voltage`、`adc2_config_channel_atten` 与 `pp_ft_headphone_test`），而 E2 镜像中上述路径与字符串全部归零。
 
-| 能力 | E2 | E2S | 证据等级 |
-|---|---|---|---|
-| 背光（AW2023 + 控制层） | 无 | 有 | 观测 |
-| 耳机插入检测 | 无 | 有 | 观测 |
-| USB-C CC1/CC2 ADC 采样/校准 | 无 | 有（ADC2） | 观测 |
-| 产测 背光/耳机 | 无 | 有 | 观测 |
-| 设置页“阅读灯光” | 无 | 有 | 观测 |
-| NVS `BLBri` | 无 | 有 | 观测 |
-| 内嵌 Opus 音频 | 1 段 14,321 B | 3 段 35,445 B | 观测 |
-| PM 锁 info 日志 / `clean` | 无 | 有 | 观测 |
-| `i2c_bus` 代次 | 新（deinit/refcount） | 旧（`_with_conf`） | 观测 |
-| TTF/数据同步 MD5 日志 | 有 | 无 | 观测 |
-| `fs_*` 文件操作日志 | 无 | 有 | 观测 |
-| EPD 引脚/LUT、按键、GPIO5 充电、电池 ADC、ES8311/I2S、SD/FATFS、Wi-Fi/BLE、RTC、字体 | 相同 | 相同 | 观测 |
+- **观测结论**：E2 固件不存在耳机插入检测以及 CC1、CC2 的 ADC2 采样代码。
+- **推断**：E2S 利用 USB-C CC 引脚支持音频配件检测，E2 的 USB-C 仅负责充电与数据传输。
+- **未知**：因未拆机查看 E2 PCB 实体，尚不能仅凭无检测代码反推物理插座是否存在。
 
-### 3.1 耳机 + USB-C CC（除背光外最大的实质差异）
+**充电检测一致性验证**：双方均注册 **GPIO5（引脚掩码 `0x20`）** 中断处理函数 `battery_charge_ping_irq_register`，反汇编指令完全一致（E2S 位于 `0x4202E07B`/`0x4202E0A7`，E2 位于 `0x4200BD77`/`0x4200BDA4`）。
 
-E2S 有源文件 `./components/headphone/headphone_check.c`，E2 **没有这个文件路径**。
-随之消失的字符串/能力（E2 计数全为 0）：
+### 3.3 背光、UI 与 NVS
 
-- `headphone_insert_detect: %d` —— 耳机插入检测
-- `cc1 cc2 voltage: %d mV %d mV` / `PULLUP cc1 cc2 voltage` / `cc cali data: %d mV (%d %d)`
-- `adc2_config_channel_atten(CC1_ADC_CHANNAL, CC_ADC_ATTEN)` /
-  `adc2_config_channel_atten(CC2_ADC_CHANNAL, CC_ADC_ATTEN)` / `adc2_get_raw` / `ADC2 Atten Err`
-- `pp_ft_headphone_test: step %d` / `data_len err`
+E2S 独有 `./components/backlight/aw2023.c`、`./components/backlight/backlight_ctrl.c`、字符串 `aw2023`（28 次）与 `backlight`（18 次）、NVS 键 `BLBri`、`AppGuiGet/SetBacklightBrightness`、设置页 `gui_page_set_backlight` 及其正体中文标签 **阅读灯光**。在全部 27 个 NVS 键中，除 E2 缺少 `BLBri` 外，其余 26 个授权、校准与状态键（`sn`、`key`、`bind`、`cal_*`、`bookCfg`、`bookAvai`、`VoiceVol`、`VoicePlay` 等）双方完全一致。
 
-结论：
+### 3.4 产测、PM 锁日志与软件代差
 
-- 【观测】E2 没有耳机插入检测，也没有 CC1/CC2 的 ADC2 电压采样/校准。
-- 【推断】E2S 通过 USB-C CC 做耳机/附件检测；E2 的 USB-C 只剩充电。
-- 【未知】E2 是否有物理耳机口（没有检测代码不等于没有座子）。
+- **产测差异**：E2 缺少 `ft_backlight_test_task`、`ft_headphone_test_task` 与 `MM_FT_SPEAKER_TEST`，但双方均保留 `ft_play_test_task`（配 `VoiceVol` 与 `VoicePlay` 和 ES8311 I2S 音频播放）、`ft_deepsleep_test_task` 与 `ft_diskio_init`。
+- **PM 锁日志**：双方均存在 `pm_light_sleep_lock_*` API，E2 仅保留错误日志而 E2S 多出 `acquire`/`release`/`hold`/`clean` 等 info 级成功日志，不可据此误判 E2 没有做轻睡保护。
+- **软件线差异**：双方 IDF 路径均指向 v4.4 分支（app descriptor 的 `idf` 字段记录的是应用本身 Git 提交）。E2S 多出 6 条 `fs_*` 操作日志；E2 携带较新的 `i2c_bus` 引用计数释放接口与 `caculate_ttf_font_md5` 日志。
 
-**充电检测本身没变**：两边都是 **GPIO5**（pin mask `0x20`）中断，
-`battery_charge_ping_irq_register` 逐指令一致：
+### 3.5 内嵌 Opus 音频对照
 
-- E2S `l32r ... (0x20)` @0x4202E07B，`movi a10,5`（gpio_isr_handler_add）@0x4202E0A7
-- E2 `l32r ... (0x20)` @0x4200BD77，`movi a10,5` @0x4200BDA4
-
-### 3.2 背光（已知）
-
-E2S 独有：
-
-- 源文件 `./components/backlight/aw2023.c`、`./components/backlight/backlight_ctrl.c`
-- 字符串 `aw2023`（28 次）、`AW2023`（8 次）、`backlight`（18 次）
-- NVS 键 `BLBri` 与 `AppGuiGet/SetBacklightBrightness`
-- 设置页 `gui_page_set_backlight`（+`_init`/`_deinit`）与文案 `阅读灯光`
-- 产测 `ft_backlight_test_task`
-
-E2 侧全部为 0。
-
-### 3.3 产测
-
-- E2S：`ft_backlight_test_task`（3 次）、`ft_headphone_test_task`（2 次）、
-  `MM_FT_SPEAKER_TEST`（2 次，带 `opus_id`）。
-- E2：没有上述三项；`ft_play_test_task`、`ft_deepsleep_test_task`、`ft_diskio_init`
-  两边都有，key/lcd 产测两边都有。
-
-【推断】E2 的音频播放能力仍在（`ft_play_test_task`、`VoiceVol/VoicePlay`、
-ES8311/I2S 都在），只是没有 E2S 那条扬声器/耳机/背光产测路径。
-
-### 3.4 UI / NVS
-
-- GUI 页：E2S 多 `gui_page_set_backlight`、`gui_page_set_backlight_init`、
-  `gui_page_set_backlight_deinit`；E2 没有。E2 有一个独立的 `gui_page_common`
-  字符串而 E2S 没有，但两边都有 `gui_page_common_page_factory_test_*`，属于命名/字符串布局差异，不是页面缺失。
-- 文案：E2S 有 `阅读灯光`，E2 没有；`单击` 两边都有（各 2 次）。
-- NVS：27 个已知键里 **只差 `BLBri`**。`sn/key/bind/cal_*/bookCfg/bookAvai/
-  markIdx0/1/VoiceVol/VoicePlay/...` 全在两边。
-
-### 3.5 功耗/刷新路径（易误判：锁 API 两边都有）
-
-两边**都有** `pm_light_sleep_lock_*` API；E2 有 create/acquire/release/hold 的
-**错误**日志，E2S 在此基础上多出 info 级成功日志：
-
-- E2S-only：`pm_light_sleep_lock_create: id=%d name=%s`、
-  `..._acquire: id=%d name=%s`、`..._release: id=%d name=%s cnt=%d %p`、
-  `..._hold: id=%d name=%s cnt=%d`、`..._clean: id=%d name=%s cnt=%d %p`
-- E2 没有 `pm_light_sleep_lock_clean` 这个字符串（clean 可能是 E2S 新增）。
-
-EPD 刷新路径里的 acquire/release **info 日志**只在 E2S 出现；E2 可能仍调用锁，
-只是不打日志。
-
-【推断】锁机制两边都有；E2S 多了 info 日志和 `clean`。不要据此认为 E2 不做
-light-sleep 保护。
-
-### 3.6 内嵌 Opus 音频
-
-| 镜像 | VMA | 长度 | Ogg 页数 | MD5 |
+| 镜像版本 | DROM VMA | 音频长度 | Ogg 页数 | MD5 校验值 |
 |---|---|---|---|---|
-| E2 | 0x3C17BA54 | 14,321 B | 4 | `80fd534a27b97d2580036b91c2a60b77` |
-| E2S | 0x3C17D034 | 7,692 B | 3 | `aa21f81c28ea7eeebbc062f925567671` |
-| E2S | 0x3C17EE40 | 14,321 B | 4 | `80fd534a27b97d2580036b91c2a60b77` |
-| E2S | 0x3C182634 | 13,432 B | 4 | `d88e72bb9940845994b051a04be15232` |
+| E2 (`1.3.759`) | `0x3C17BA54` | 14,321 B | 4 | `80fd534a27b97d2580036b91c2a60b77` |
+| E2S (`1.3.739`) | `0x3C17D034` | 7,692 B | 3 | `aa21f81c28ea7eeebbc062f925567671` |
+| E2S (`1.3.739`) | `0x3C17EE40` | 14,321 B | 4 | `80fd534a27b97d2580036b91c2a60b77` |
+| E2S (`1.3.739`) | `0x3C182634` | 13,432 B | 4 | `d88e72bb9940845994b051a04be15232` |
 
-E2S 比 E2 多 7,692 + 13,432 = **21,124 B**，占 DROM 差 23,112 B 的 **91.4%**。
-E2 那一段与 E2S 中间那段**逐字节相同**。
+E2 唯一一段内嵌 Opus 与 E2S 中间那段完全相同；E2S 多出的 7,692 B 与 13,432 B（共 21,124 B）占两版 DROM 总差值 23,112 B 的 91.4%，推断为扬声器或耳机产测提示音。
 
-【推断】多出的两段是产测/提示音（E2S 有 speaker/headphone/backlight 产测）；
-具体哪段对应哪个测试未验证。
+### 3.6 BLE 广播标识与 A5 设备 JSON
 
-### 3.7 软件代差（不是硬件）
-
-- `i2c_bus`：E2 有 `i2c_bus_delete`、`i2c_driver_deinit`、`i2c not inited`、
-  `i2c%d is also handled by others ref_counter=...`；E2S 有
-  `i2c_master_cmd_begin_with_conf`、`reinit error`、`aw2023_i2c_init/deinit`。
-- MD5：E2 有 `caculate_ttf_font_md5`（2 次）、`caculate:md5_code:`、
-  `DATA-SYNC:current md5_code:`；E2S 完全没有。
-- `fs_*` 日志：E2S 多 6 条 info 日志（fopen/fclose/opendir/closedir/try_mkdir/unlink）；
-  E2 的函数还在（`fs_fopen` 仍出现 5 次），只是不打这些日志。
-- 调试日志：E2 多 `[zhangj] e: now_time ...`、`[zhangj] e: study_date ...`；
-  E2S 多 `BAT_BAR_UPDATE: battery percentage=...`。
-- IDF 代际：两边都含 v4.4 系路径（`/IDF/components/esp_adc_cal/esp32s3/esp_adc_cal.c`、
-  `/IDF/components/driver/i2c.c`、`/IDF/components/bt/controller/esp32s3/bt.c`），
-  倾向同一 IDF 大版本；app 描述里的 `idf` 字段是 app 的 git 版本，不是 IDF 版本。
-
-【推断】E2（1.3.759）这条线比 E2S（1.3.739）的通用组件更新；
-E2S 是另一条产品分支，不是简单的新旧关系。
-
-### 3.8 型号 / 认证
-
-| 项 | E2 | E2S |
+| 标识项 | E2 (`1.3.759`) | E2S (`1.3.739`) |
 |---|---|---|
-| BLE 名 | `Paperang_E2` | `Paperang_E2S` |
-| CMIIT ID | `2022DP8563` | `2022DP13248` |
-| 用户可见版本 | 1.3.759 | 1.3.739 |
-| A5 设备 JSON `DevName` | `Paperang_E2` | `Paperang_E2S` |
+| BLE 广播名与 A5 `DevName` | `Paperang_E2` | `Paperang_E2S` |
+| CMIIT 核准代码 | `2022DP8563` | `2022DP13248` |
+| A5 设备信息其余字段 | 完全一致（含 `RomPosition`、`RomSize`、`DevSn`、`WiFiSupport`、`BleSupport`、`OtaElapsedTime`、`Book`） | 完全一致 |
 
-A5 设备 JSON 模板其余字段完全一致（`RomPosition/RomSize/DevSn/WiFiSupport/
-BleSupport/OtaElapsedTime/Book`）。
+## 4. 段体积账单
 
-## 4. 体积账
-
-| 类型 | E2 | E2S | 差 |
+| 段类型 | E2 (`1.3.759`) | E2S (`1.3.739`) | 体积差（E2 减 E2S） |
 |---|---|---|---|
-| DROM | 469,756 | 492,868 | **-23,112** |
+| DROM | 469,756 | 492,868 | -23,112 |
 | DRAM | 19,692 | 19,692 | 0 |
 | IRAM | 88,112 | 88,112 | 0 |
-| IROM | 1,410,264 | 1,415,396 | **-5,132** |
+| IROM | 1,410,264 | 1,415,396 | -5,132 |
 | RTC | 10,168 | 10,152 | +16 |
 | 段负载合计 | 1,997,992 | 2,026,220 | -28,228 |
-| 文件 | 1,998,128 | 2,026,352 | -28,224 |
+| 整文件体积 | 1,998,128 | 2,026,352 | -28,224 |
 
-- IRAM 两边总量相同（88,112 B），只是段边界/加载地址不同
-  （E2: 0x40378000+0x8800 / 0x40380800+0xD030；
-  E2S: 0x40378000+0x2DB8 / 0x4037ADB8+0x12A78），按地址逐段比会误判。
-- 文件差比段负载差少 4 B，是 checksum 前填充对齐不同（E2 pad 15 B，E2S pad 11 B）。
-- DROM 差 23,112 B 里 21,124 B 是两段多出的 Opus；剩余约 1,988 B 是
-  背光/耳机/CC 的字符串与表。
-- IROM 差 5,132 B 是背光 + 耳机/CC + 背光页 + 产测任务的代码。
+说明：两边 IRAM 总和均为 88,112 B，差异仅在段界对齐（E2 为 `0x40378000+0x8800` 与 `0x40380800+0xD030`，E2S 为 `0x40378000+0x2DB8` 与 `0x4037ADB8+0x12A78`）；整文件体积差比负载差少 4 B 是尾部 16 B 对齐填充所致。两镜像放入 `0x1F0000`（2,031,616 B）分区槽后，E2 剩余 33,488 B，E2S 剩余 5,264 B。
 
-OTA 槽 0x1F0000（2,031,616 B）：E2 余 33,488 B，E2S 余 5,264 B。
+## 5. 确认完全一致的硬件与字体地址表
 
-## 5. 确认相同的部分
+- **EPD GPIO 与 SPI**：E2S `epd_hal_gpio_init`（`0x4202A828`）与 E2（`0x4202476C`）指令一致（`BUSY=47`、`RST=48`、`CS=40`、`DC=39`、`MOSI=41`、`SCLK=42`，注：原厂变量标注中将 39 与 40 写成 CS/PWR 位但实际传输层由 40 控片选、39 控数据命令）。
+- **720 B EPD 波形表**：MD5 均为 `761cfaebe95df1d604480ca717df5f64`（E2 位于 `0x3C17A1B4`，E2S 位于 `0x3C17B4B0`）。
+- **按键与充电**：五键驱动逻辑一致，GPIO7 与 GPIO8 掩码（`0x80`、`0x100`）与 GPIO5 充电中断均一致。
+- **6 套 LVGL 字体地址对照**：
+  - 12 px：E2 `0x3C16D738` / E2S `0x3C16EE18`
+  - 16 px：E2 `0x3C1737B4` / E2S `0x3C174CD0`
+  - 18 px：E2 `0x3C1762B0` / E2S `0x3C177550`
+  - 22 px：E2 `0x3C176468` / E2S `0x3C177708`
+  - 30 px：E2 `0x3C1766B0` / E2S `0x3C177950`
+  - `montserrat_14`：E2 `0x3C1B8804` / E2S `0x3C1BE730`
 
-- **EPD**：E2S `epd_hal_gpio_init` @0x4202A828 与 E2 @0x4202476C 逐指令相同
-  （仅 call/literal 地址不同）：BUSY=47、RST=48、CS=39、PWR=40；mask
-  `0x8000/0x10000/0x80/0x100`；`gpio_set_level(48,1)(39,1)(40,1)`。
-  SPI MOSI=41、SCLK=42 也在同一驱动里。
-- **LUT**：720 B 表逐字节相同，MD5 `761cfaebe95df1d604480ca717df5f64`
-  （E2S @0x3C17B4B0，E2 @0x3C17A1B4）。
-- **充电检测**：GPIO5，mask `0x20`，`gpio_isr_handler_add(5)` 两边一致。
-- **按键**：key.c 的 5 键字符串两边一致；同一个 GPIO 初始化函数里 GPIO7/8 的
-  mask `0x80/0x100` 也一致。按键扫描脚的逐脚对比未做（没有发现 key.c 字符串差异）。
-- **字体**：6 个 `lv_font_t` 结构都在，字段一致（12/16/18/22/30 px + montserrat_14）：
-  - 12px：E2 0x3C16D738 / E2S 0x3C16EE18
-  - 16px：E2 0x3C1737B4 / E2S 0x3C174CD0
-  - 18px：E2 0x3C1762B0 / E2S 0x3C177550
-  - 22px：E2 0x3C176468 / E2S 0x3C177708
-  - 30px：E2 0x3C1766B0 / E2S 0x3C177950
-  - montserrat_14：E2 0x3C1B8804 / E2S 0x3C1BE730
-- **A5 设备 JSON**：除 `DevName` 外逐字段相同。
-- **NVS**：27 键里 26 个相同，只差 `BLBri`。
-- **音频/存储/无线**：ES8311（各 3 次）、I2S、SD/FATFS、Wi-Fi、Bluedroid、RTC
-  的字符串/组件都在两边。
+## 6. 工作区复现命令与注意事项
 
-## 6. 未知
-
-1. **E2 的 bootloader / 分区表 / flash 容量**：只有 app-only 包，无法验证。
-   E2 app 能装进 E2S 的 0x1F0000 槽（余 33,488 B），但 E2 自己的槽位布局未知。
-2. **没有 E2 真机**：所有结论都是静态的，未运行验证。
-3. **E2 是否有物理耳机口**：固件没有检测代码，不能反推座子是否存在。
-4. **CC1/CC2 的用途**：按代码看在 `headphone_check.c` 里，倾向耳机/附件检测；
-   也可能是充电器 CC 检测，未实测。
-5. **互刷行为**：未测试。E2 固件刷 E2S 预计能启动（屏/键/充电/音频对得上），
-   但会丢背光和耳机/CC；E2S 固件刷 E2 会去初始化 AW2023 和耳机检测，
-   如果 E2 的 I2C 35/18 或相关脚被别的功能占用，行为未知。
-
-## 7. 复现
+在拥有原厂二进制的本地分析工作区中运行以下命令可重新核对段表与差异；使用指令级反汇编时请将 `$OBJDUMP` 替换为本地安装的 `xtensa-esp32s3-elf-objdump` 路径：
 
 ```sh
 python3 tools/e2_e2s_diff.py
 ```
 
-输出段表、哈希、关键字符串计数、源文件/GUI/NVS 差异、内嵌 Opus、LUT MD5、
-字体结构与设备 JSON。
-
-指令级复核（先把 IROM 段切出来）：
+切出两版 `0x42000020` IROM 段并反汇编对照 EPD GPIO 初始化：
 
 ```sh
 python3 - <<'PY'
 import struct
 for src, dst in [("downloads/paperang_e2-v1_3_759_13a9f.bin", "/tmp/e2_irom.bin"),
-                 ("downloads/paperang_e2s-v1_3_739_e5938.bin", "/tmp/e2s_irom.bin")]:
-    b = open(src, "rb").read()
-    n, o = b[1], (24 if b[8] == 0xEE else 8)
-    for _ in range(n):
-        la, ln = struct.unpack_from("<II", b, o)
-        o += 8
-        if la == 0x42000020:
-            open(dst, "wb").write(b[o:o+ln])
-        o += ln
+				 ("downloads/paperang_e2s-v1_3_739_e5938.bin", "/tmp/e2s_irom.bin")]:
+	b = open(src, "rb").read()
+	n, o = b[1], (24 if b[8] == 0xEE else 8)
+	for _ in range(n):
+		la, ln = struct.unpack_from("<II", b, o)
+		o += 8
+		if la == 0x42000020:
+			open(dst, "wb").write(b[o:o+ln])
+		o += ln
 PY
 
-OD=~/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin/xtensa-esp32s3-elf-objdump
-$OD -D -b binary -m xtensa --adjust-vma=0x42000020 \
-    --start-address=0x4202A828 --stop-address=0x4202A8E8 /tmp/e2s_irom.bin
-$OD -D -b binary -m xtensa --adjust-vma=0x42000020 \
-    --start-address=0x4202476C --stop-address=0x4202482C /tmp/e2_irom.bin
+"$OBJDUMP" -D -b binary -m xtensa --adjust-vma=0x42000020 \
+	--start-address=0x4202A828 --stop-address=0x4202A8E8 /tmp/e2s_irom.bin
+"$OBJDUMP" -D -b binary -m xtensa --adjust-vma=0x42000020 \
+	--start-address=0x4202476C --stop-address=0x4202482C /tmp/e2_irom.bin
 ```
 
-## 8. 一句话给后续开发
-
-- 从 E2S 固件删掉背光/耳机/CC 三块，基本就是 E2 固件的行为面；
-- E2 的通用组件略新（i2c_bus、MD5 日志），E2S 的 media/产品层更全；
-- 屏、键、充电、音频 codec、存储、无线在固件层没有发现差异；
-- 没有 E2 真机和 E2 分区表之前，不要假设 E2 固件可以直接当 E2S 的降级包用。
+注意在未核对 E2 自身 Flash 分区表与外设占用前，不要直接把原厂 E2 固件刷入 E2S 当作降级包，也不要把未探测硬件直接写入 E2 并不具备的 AW2023 引脚。

@@ -1,269 +1,144 @@
-# PROTOCOL: e2s_mp 的 Miaopaper 兼容 BLE 协议
+# BLE 通信与原地升级协议参考
 
-目标是让原版 MiaoPaper.html 连上就能用。服务、特征 UUID、opcode、字节序、
-状态码和应答形状按参考实现对齐（`refs/Miaopaper/Firmware/src/ebook_ble.c`
-与 `MiaoPaper.html`）。本工程不新增 op。
+本协议兼容原版 Miaopaper 客户端和服务规范，并针对 Paperang E2 和 E2S 阅读器扩展了两部分能力：突破 8 本上限的 16-bit 动态书库索引，以及 `0x50..0x54` 原生 BLE 原地固件自更新协议。本协议不碰 Bootloader、分区表、NVS、官方原厂槽与原厂内置字库区。
 
-本文按当前 `main/mp_ble.c` 和 `main/mp_app.c` 写。未上真机，未跑原版
-web tool。已知偏差见 §9，验证范围见 §11。
+## 1. GATT 服务、广播与射频管理
 
----
+### 1.1 服务与特征表
 
-## 1. 连接与 GATT
-
-### 1.1 服务与特征
-
-| 用途 | Service | Characteristic | 属性 |
+| 用途 | Service UUID | Characteristic UUID | 属性与说明 |
 |---|---|---|---|
-| 书、字库、锁图、设置、调试 | `0x221F` | `0x331F` | Write + WriteNoRsp + Notify |
-| 对时 | `0x1F10` | `0x1F1F` | Write + WriteNoRsp + Notify |
-| 电池 | `0x180F` | `0x2A19` | Read + Notify（1 B 百分比） |
-| 温度 | `0x181A` | `0x2A1F` | Read + Notify（int16 LE，固定 25） |
-| 设备信息 | `0x180A` | `0x2A50` | Read（PnP 7 B） |
+| 传书、字库、锁屏图、设置、调试与原地 OTA | `0x221F` | `0x331F` | `Write`、`WriteNoRsp`、`Notify` |
+| 时间同步 | `0x1F10` | `0x1F1F` | `Write`、`WriteNoRsp`、`Notify`（固件不在该特征发通知，但必须保留 `Notify` 以兼容原版客户端 `startNotifications()`） |
+| 电池电量 | `0x180F` | `0x2A19` | `Read`、`Notify`，1 B 无符号百分比 |
+| 环境温度 | `0x181A` | `0x2A1F` | `Read`、`Notify`，`int16` 小端，E2 与 E2S 无传感器故固定返回 25 |
+| 设备信息 | `0x180A` | `0x2A50` | `Read`，7 B PnP ID |
 
-- `0x1F1F` 必须保留 NOTIFY 属性。原版 web 的 `setupRxTx()` 无条件调用
-  `startNotifications()`，缺少 notify 会被浏览器拒绝并断开连接。本工程
-  不在该特征上发通知。
-- Device Name 为 `ESL`，照抄参考实现。扫描响应名为 `MPP_E2S`，web 只按
-  `namePrefix:'MPP'` 过滤。
-- `0x2A1F` 是 int16 LE。`0x2A50` 是 7 B PnP ID。
-- 没有 128-bit EPD 推屏服务。原版 web 不使用它。
+### 1.2 广播包与隐私保护
 
-### 1.2 广播
+- **设备名与过滤**：GATT `Device Name` 为 `ESL`；广播与扫描响应中的设备名固定为 `MPP_E2S`（无 MAC、SN 或 efuse 后缀），兼容按前缀 `MPP` 扫描的客户端。
+- **主广播包结构（29 B，满足 31 B 上限）**：包含 `Flags`（3 B）、完整设备名 `MPP_E2S`（9 B）以及 `0x181A` Service Data（17 B）。扫描响应包同时保留完整设备名 `MPP_E2S`，确保手机被动扫描或漏收扫描响应时仍可一帧识别。
+- **Service Data 13 B 载荷**：顺序为 `MAC6（全 0）`、`temp（int16 BE，固定 25）`、`humi（1 B，0）`、`BatL（1 B 电量百分比）`、`BatmV（uint16 BE 毫伏）`、`counter（1 B，每次更新广播递增）`。
+- **广播间隔**：固定 `MP_BLE_ADV_ITVL=480`，即 `480 × 0.625 ms = 300 ms`。
 
-- 广播数据为 Flags（3 B）加 `0x181A` Service Data（AD 长度 16）。
-- 13 B 载荷：`MAC6(全 0) + temp2(大端) + humi1(0) + batL1 + batmV2(大端)
-  + counter1`。counter 每次刷新加 1。
-- 广播间隔 1.0 s，即 `1600 × 0.625 ms`。
-- MAC 字段恒为 0。设备不广播、不打印 MAC、SN、efuse 或 NVS。
-- 扫描响应放名字，广播数据里不放名字。
+### 1.3 MTU、连接间隔与发送队列
 
-### 1.3 MTU 与连接参数
-
-| 项 | 值 |
-|---|---|
-| preferred MTU | 247 |
-| 设备主动交换 | 连接后 `ble_gattc_exchange_mtu()`；上传开始若 MTU < 100 再试一次 |
-| 连接间隔 | 6..8（7.5..10 ms），latency 0，timeout 2000（20 s） |
-| notify 上限 | `min(244, MTU-3)`，超长直接失败 |
-| `0x33` 要求 | MTU ≥ 166（3 + 160 B） |
-
-`ROLE_CENTRAL` 和 `GATT_CLIENT` 在 `sdkconfig.defaults:32-33` 打开。
-`build/config/sdkconfig.h` 中为 1，ELF 含 `ble_gattc_exchange_mtu`。
-中央不主动 requestMTU 时，设备仍会主动谈一次。
-
-### 1.4 安全
-
-使用 `No_Security`，不配对、不加密（`sm_io_cap=NO_IO`、`sm_bonding=0`、
-`sm_mitm=0`）。锁屏时的应用层白名单因此是必需的安全边界，不能依赖链路加密。
-
-### 1.5 发送队列
-
-- app 主循环每轮先抽干 BLE 队列，再取按键。
-- 队列深 48（`MP_BLE_REQ_QUEUE`），约为原版 web 5832 B 发送窗口的 2 倍。
-- 队列满时 `dropped++`，写回包路径返回 `ATT INSUFFICIENT_RES`。
-  1 MB 上传的目标是 `dropped==0`，尚未在真机验证。
-- 断连时 `xQueueReset` 并回调 `conn_cb(0)`，上一会话的残留包不会进入下一会话。
-
----
-
-## 2. 帧、字节序与长度
-
-- 写包首字节是 opcode。只有 `0x10..0x44` 会到应用层，其余忽略。
-  参考固件里其他首字节会进入 OTA 分支，本工程没有 OTA。
-- 多字节一律大端（u16、u24、u32）。
-- `mp_ble_req_t.len` 是 opcode 之后的字节数。参考实现的 `payload_len`
-  含 opcode，换算为 `payload_len = 1 + req->len`。
-- 单次写载荷上限 244 B（MTU-3）。`0x11` 和 `0x17` 的数据部分上限 243 B。
-
----
-
-## 3. 状态码
-
-| 值 | 名称 | 含义 |
+| 参数 | 规范值 | 实现机制 |
 |---|---|---|
-| `0x00` | OK | 成功 |
-| `0x01` | SLOTS_FULL | 8 槽全是 DONE |
-| `0x02` | NO_SPACE | 空间不足（free < total + 64 KiB） |
-| `0xFD` | BAD_PARAM | 包长、长度或参数非法 |
-| `0xFE` | BUSY | 面板忙、已有上传会话或锁屏拒绝 |
-| `0xFF` | FAIL | 通用失败、槽不存在、长度不符或锁屏拒绝 |
+| Preferred MTU | 247 B | 开启 `CONFIG_BT_NIMBLE_ROLE_CENTRAL` 与 `CONFIG_BT_NIMBLE_GATT_CLIENT`，连接建立后设备端主动调用 `ble_gattc_exchange_mtu()` 发起协商；上传开始若 MTU 小于 100 会再尝试一次 |
+| 上传态连接参数 | 间隔 7.5 到 10 ms（`6..8`），latency 0，超时 20 s | 由 `mp_ble_set_upload_active(1)` 触发 |
+| 空闲连接参数 | 间隔 50 到 75 ms（`40..60`），latency 4，超时 20 s | 上传结束或空闲连接阶段自动切回以降低功耗 |
+| 单包载荷上限 | `min(244, MTU - 3)` | `0x33` 回读锁屏图要求可用 Notify 载荷至少 163 B，即链路 MTU 至少 166 |
+| 收包队列深度 | `MP_BLE_REQ_QUEUE = 48` | 主循环每轮先抽干队列再读按键；断连时立即 `xQueueReset` 并中止未完成上传会话 |
 
-`0x10` 的失败应答一律 3 字节：`[0x10][st][0xFF]`。
-`0x15` 的失败应答是 `[0x15][idx][0xFF]`，索引在前。
+### 1.4 链路安全、启停与射频自愈
+
+- **链路安全等级**：采用 `No_Security`（无配对、无绑定、无加密）。因此锁屏状态下必须由应用层白名单保护设备文件，不可依赖链路安全。
+- **彻底停栈与重开自愈**：在设置中关闭蓝牙、触发自动省电关闭（锁屏 2 分钟无 BLE 通信或全局 10 分钟空闲）或深睡前，系统调用 `mp_ble_stop()` 优雅断开连接、停 NimBLE 并关闭 BT 控制器与 Modem 电源域。针对 ESP32-S3 在 ESP-IDF v6.1.1 下停控重开后射频无法发包的问题，初始化阶段通过 `esp_phy_modem_init(0)` 固定保留 84 B PHY 数字寄存器备份，停控后补调 `phy_init_flag()`，并在启停过程中持有 `ESP_PM_APB_FREQ_MAX` 与 `ESP_PM_NO_LIGHT_SLEEP` 锁，确保二次调用 `mp_ble_start()` 后正常发包并被手机重新扫描。
 
 ---
 
-## 4. op 表
+## 2. 帧格式、状态码与扩展索引规则
 
-| op | 名称 | 请求（op 之后） | 应答 | 实现要点 |
+- **协议字节序**：除兼容扩展槽位请求的 2 B 小端索引外，其余长度、偏移与时间戳均采用大端编码。
+- **Opcode 路由范围**：`0x331F` 特征接收包首字节 `op`。`chr_main_access()` 放行 `0x10..0x44` 以及 `0x50..0x54` 进入应用处理队列（其中 `0x42..0x44` 在写回调中就地应答）。`0x1F1F` 特征仅处理 `0xDD` 对时。
+- **状态码定义（`main/mp_ble.h`）**：
+
+| 状态码 | 宏名 | 含义 |
+|---|---|---|
+| `0x00` | `MP_ST_OK` | 成功 |
+| `0x01` | `MP_ST_SLOTS_FULL` | 书库槽位已满（达到 `MP_MAX_SLOTS=0xFFFE` 或存储上限） |
+| `0x02` | `MP_ST_NO_SPACE` | SD 卡可用空间不足（需满足 `free >= total + 64 KiB`） |
+| `0x10` | `MP_ST_OTA_LOW_BATT` | 电量低于 20% 且未充电，拒绝启动或提交原地 OTA |
+| `0x11` | `MP_ST_OTA_STAGE_DIRTY` | `0x530000` 暂存区存在非 `0xFF` 且非本引擎魔数头的未知数据 |
+| `0x12` | `MP_ST_OTA_BAD_IMAGE` | 镜像头、`esp_image_verify`、芯片 ID、`project_name` 或运行槽校验失败 |
+| `0x13` | `MP_ST_OTA_SHA_MISMATCH` | 整包 SHA-256 与开始阶段声明值不匹配 |
+| `0x14` | `MP_ST_OTA_SEQ` | OTA 数据分片偏移不连续（低于或高于已写高水位） |
+| `0x15` | `MP_ST_OTA_FLASH_ERR` | 暂存区 Flash 擦写或回读校验失败 |
+| `0x16` | `MP_ST_OTA_LOCKED` | 设备处于锁屏状态，拒绝写入类或执行类 OTA 命令 |
+| `0xFD` | `MP_ST_BAD_PARAM` | 请求长度不足或参数越界 |
+| `0xFE` | `MP_ST_BUSY` | 当前已有会话、处于调试模式或链路 MTU 不足以回传 |
+| `0xFF` | `MP_ST_FAIL` | 通用失败、目标不存在、大小不符或被锁屏白名单拒绝 |
+
+- **16-bit 动态书库槽位向后兼容规则**：当书库数量小于 255 本时，旧客户端按单字节槽号与原有应答前部字段解析即可正常收发；当数量达到或超过 255 本时，`0x13`、`0x15` 与 `0x20` 允许发送 2 B 小端槽号（`slot_lo`、`slot_hi`），对应应答在尾部追加 `slot_hi` 字节保持向下兼容。
+
+---
+
+## 3. 原版兼容命令集（`0x10..0x44` 与 `0xDD`）
+
+| Opcode | 名称 | 请求格式（不含 op） | 应答格式 | 核心语义与约束 |
 |---|---|---|---|---|
-| `0x10` | 书-开始 | `[title_len][title…][total u24][enc]` | `[0x10][st][slot]` | `title_len ≥ 2`；`total>0`；`title_len>19` 截到 19 且不切断双字节；8 槽满回 `0x01`；忙回 `0xFE`；空间不足回 `0x02`；存储失败回 `0xFF`；参数错回 `0xFD`。失败也回 3 字节，slot 为 `0xFF` |
-| `0x11` | 书-数据 | `[raw 1..243]` | 每累计 256 B：`[0x11][written u24]` | 无会话时回 `written=0`；没有 offset，按 `off=written` 顺序写；越界或写失败立即 `upload_abort()`，随后回 `written=0`；收到数据刷新 60 s 超时 |
-| `0x12` | 书-结束 | `[]` | `[0x12][st][slot][written u24]` | 必须 `written==total` 且 `mp_store_finish()` 成功（含 `fstat` 大小核对），否则回 `0xFF` 并 abort；成功置 DONE |
-| `0x13` | 删书 | `[idx]` | `[0x13][st]` | 删当前打开的书时先 flush 和关书；在阅读屏则回 CLOCK；成功后 `mp_progress_save(idx,0)`；上传该槽时回 `0xFE`；失败回 `0xFF` |
-| `0x14` | 书数 | `[]` | `[0x14][count]` | 只数 DONE；存储不可用回 0 |
-| `0x15` | 查单本 | `[idx]` | 3 条：`[0x15][idx][0x00][title 0..11]`（15 B）、`[0x15][idx][0x01][title 12..19]`（11 B）、`[0x15][idx][0x02][len u24][enc]`（7 B） | 三条背靠背，不插延时；空槽、存储不可用或参数错回 `[0x15][idx][0xFF]`；实现未使用 `0xFE` |
-| `0x16` | 字库-开始 | `[total u24]` | `[0x16][st]` | 开新会话；忙回 `0xFE`；存储失败回 `0xFF`；`0x18` 以实际收到 261,696 B 为准 |
-| `0x17` | 字库-数据 | `[raw]` | 每 256 B `[0x17][written u24]` | 与 `0x11` 相同 |
-| `0x18` | 字库-结束 | `[]` | `[0x18][st]` | `written == 261696` 且 `font.bin` 大小为 261,696，否则回 `0xFF` |
-| `0x19` | 状态 | `[]` | `[0x19][font_ok][book_cnt][lock_ok][att_mtu]` | `font_ok` 来自 `mp_store_font_ok()`，内嵌 HZK16 或上传的 261,696 B 文件都算有字库；`book_cnt` 是真实 DONE 数；`lock_ok` 是 0xAA 标志；`att_mtu` 夹到 255。连接后 2 s 主动发一次 |
-| `0x1A` | 目录压缩 | `[]` | `[0x1A][st]` | 回收非 DONE、非当前会话的槽；上传中回 `0xFE`；存储失败回 `0xFF` |
-| `0x20` | 打开书 | `[idx]` | `[0x20][st]` | DEBUG 或上传中回 `0xFE`；存储、idx 或坏书失败回 `0xFF` 并保持当前屏；成功切到 READ |
-| `0x21` | 关闭书 | `[]` | `[0x21]`（1 B） | 保存进度、清 `pending_ok`、回 CLOCK、全刷；DEBUG 下只回包；锁屏下只 flush 进度并回包，不切屏不刷新 |
-| `0x30` | 锁图-开始 | `[total u24]`，必须 4000 | `[0x30][st]` | 非 4000 回 `0xFD`；忙回 `0xFE`；写 `lock.tmp`，旧 `lock.bin` 保留到 `0x32` 发布；存储失败回 `0xFF` |
-| `0x31` | 锁图-数据 | `[off u16][data]`，`off+len ≤ 4000` | `[0x31][st]` | 允许乱序和覆盖；写 `lock.tmp` 并记录 4000-bit 覆盖位图；越界回 `0xFF` |
-| `0x32` | 锁图-结束 | `[]` | `[0x32][st]` | 4000 B 必须全部收到；`fsync` 后写 `0xAA` @0x0FF0，再 `rename(lock.tmp, lock.bin)`；不完整回 `0xFF`，旧图不动；成功后重载 RAM 缓存 |
-| `0x33` | 回读锁图 | `[off u16]`（空请求为 legacy，不支持） | `[0x33][off u16][data dlen]`，`dlen = min(4000-off, 160)` | 空请求回 `[0x33][0xFE]`；`off ≥ 4000` 回 `[0x33][0xFF][0xFF]`；MTU<166 回 `[0x33][0xFE]`；无图也回全 0 块；除最后一块外必须回满 160 |
-| `0x34` | 读设置 | `[]` | `[0x34][ble][sleep_idx][major][minor][patch]` | 6 B；版本取 `READER_VERSION_*` |
-| `0x35` | 写设置 | `[ble][sleep_idx]` | `[0x35][st]` | `sleep_idx` 越界夹到默认 2（180 s）；立即存盘并调用 `mp_ble_adv()` |
-| `0x40` | 调试画线 | `[y u16]` | `[0x40][st][y]` | `y` 夹到 ≤121；画全宽横线；进入 DEBUG（30 s，`0x40` 续期）；锁屏时被白名单拒绝 |
-| `0x41` | 退出调试 | `[]` | `[0x41][0]` | 清 DEBUG，回 CLOCK 并全刷；锁屏时被拒绝 |
-| `0x42/0x43/0x44` | PC1 测试 | `[]` | `[op][level]` | E2S 没有 PC1，回充电检测脚 GPIO5 的电平（1=高，0=低），不驱动也不改配置。原版 web 的“PC1 充电状态测试”页会发这三个 op |
-| `0xDD` | 对时 | `[0xDD][unix32][year u16][month][day][week]`（写在 `0x1F1F`） | 无 | 见 §7；只接受 10 B；month/day 非法丢弃；week 越界夹到 1 |
-
-补充：
-
-- `0x11` 和 `0x17` 的应答是累计已写字节的高水位，不是本包 ack。
-  越界或写失败触发 abort 后回 `written=0`，高水位已经清零。
-- `0x15` 的 title 是原始目录字节（20 B 字段，最多 19 B 加 NUL），不保证 UTF-8。
-- `0x19` 的 `book_cnt` 为 0..8，原版 web 用它显示书数。
-- `0x42..0x44` 在 `mp_ble.c` 的写回调里就地回包，不进 app 队列。
-  app 里也有同样语义的分支，正常路径不会收到。
+| `0x10` | 传书开始 | `[title_len][title...][total u24 BE][enc]` | 4 B `[0x10][st][slot_lo][slot_hi]` | `title_len >= 2`，超 19 B 截断且保护 GB2312 双字节不被切半；`total > 0`；可用空间预检通过后动态扩容目录分配槽位；失败时槽号固定 `0xFF 0xFF` |
+| `0x11` | 传书分片 | `[raw 1..243]` | 每跨过 256 B 回 4 B `[0x11][written u24 BE]` | 无会话时回 `written=0`；按顺序累计写入；越界或写失败立即中止并清理临时文件；每包刷新 60 s 超时 |
+| `0x12` | 传书完成 | 无 | 7 B `[0x12][st][slot_lo][written u24 BE][slot_hi]` | 校验 `written == total` 与真实文件长度一致，计算字数并置 `DONE`；若处于 **书库** 或 **空书库** 页则即时刷新列表 |
+| `0x13` | 删除书籍 | `[idx]`（1 B）或 `[idx_lo][idx_hi]`（2 B） | 2 B `[0x13][st]` | 删除当前正在阅读的书时先保存进度并关书回到时钟页（按场景全刷）；删除目录项、清除对应进度与目录缓存 |
+| `0x14` | 查询书数与容量 | 无 | 6 B `[0x14][cnt_sat][done u16 LE][cap u16 LE]` | `cnt_sat` 饱和至 255 兼容旧客户端；`done` 为真实已完成本数；`cap` 为当前动态目录总槽容量 |
+| `0x15` | 读取单本信息 | `[idx]`（1 B）或 `[idx_lo][idx_hi]`（2 B） | 连续 3 包：`[0x15][idx_lo][0x00][title 0..11]`（末尾可附加 `[idx_hi]`）、`[0x15][idx_lo][0x01][title 12..19]`（末尾可附加 `[idx_hi]`）、`[0x15][idx_lo][0x02][len u24 BE][enc]`（末尾可附加 `[idx_hi]`） | 当 `idx < 255` 时三包长度分别为 15 B、11 B、7 B；当 `idx >= 255` 时末尾追加 `idx_hi` 变为 16 B、12 B、8 B；槽空或无效时回 `[0x15][idx_lo][0xFF]`（`idx >= 255` 时附带 `idx_hi`） |
+| `0x16` | 字库开始 | `[total u24 BE]` | 2 B `[0x16][st]` | 启动内置外置字库替换会话；实际完成以收满 261,696 B 为准 |
+| `0x17` | 字库分片 | `[raw 1..243]` | 每跨过 256 B 回 `[0x17][written u24 BE]` | 机制同 `0x11` |
+| `0x18` | 字库完成 | 无 | 2 B `[0x18][st]` | 校验收满并落盘 261,696 B 合法 `font.bin` |
+| `0x19` | 设备状态 | 无 | 5 B `[0x19][font_ok][book_cnt][lock_ok][att_mtu]` | 内嵌 HZK16 始终使 `font_ok=1`；`book_cnt` 饱和至 255；`lock_ok` 表示有效锁屏图状态；连接建立 2 s 后主动上报一次 |
+| `0x1A` | 压缩目录 | 无 | 2 B `[0x1A][st]` | 调用 `mp_store_compact()` 回收尾部连续空槽 |
+| `0x20` | 打开书籍 | `[idx]`（1 B）或 `[idx_lo][idx_hi]`（2 B） | 2 B `[0x20][st]` | 调试或上传态返回 `0xFE`；成功打开即切换至 **阅读** 页 |
+| `0x21` | 关闭书籍 | 无 | 1 B `[0x21]` | 保存当前阅读进度，返回 **时钟主页** 并强制全刷；处于调试或锁屏态时仅刷写进度并返回确认 |
+| `0x30` | 锁屏图开始 | `[total u24 BE]` | 2 B `[0x30][st]` | `total` 必须严格等于 4,000 B；写入 `lock.tmp`，旧 `lock.bin` 持续生效直到 `0x32` 发布 |
+| `0x31` | 锁屏图分片 | `[off u16 BE][data]` | 2 B `[0x31][st]` | 校验 `off + len <= 4000`，支持乱序和覆盖写入并置位 4,000-bit 完整性位图 |
+| `0x32` | 锁屏图完成 | 无 | 2 B `[0x32][st]` | 验证全套 4,000 字节收到后 `fsync` 写入有效标志 `0xAA` 并原子替换为 `lock.bin`，同步重载 RAM 图像缓存 |
+| `0x33` | 回读锁屏图 | `[off u16 BE]` | `[0x33][off u16 BE][data dlen]` | 单块固定最多 160 B；请求空参数或链路 `MTU < 166` 立即回 `[0x33][0xFE]`；`off >= 4000` 回 `[0x33][0xFF][0xFF]`；无图时返回全 0 填充块 |
+| `0x34` | 读取设置 | 无 | 6 B `[0x34][ble][sleep_idx][major][minor][patch]` | 返回蓝牙开关、自动锁屏档位下标与固件三段版本号 |
+| `0x35` | 写入设置 | `[ble][sleep_idx]` | 2 B `[0x35][st]` | 档位越界时夹回默认值 2（180 s）；即时开关蓝牙并落盘设置；若处于设置页且空闲则重绘当前页 |
+| `0x40` | 调试画线 | `[y u16 BE]` | 3 B `[0x40][st][y]` | `y` 夹到 0..121，画全宽横线并进入 30 s 调试锁定态，反复收到可续期 |
+| `0x41` | 退出调试 | 无 | 2 B `[0x41][0x00]` | 退出调试锁定，返回 **时钟主页** 并全刷 |
+| `0x42..0x44` | 充电脚测试 | 无 | 2 B `[op][level]` | E2S 无 PC1 引脚，直接返回 GPIO5 电平（1 表示未充电高电平，0 表示充电中低电平），不改动 GPIO 配置 |
+| `0xDD` | 同步时间 | `[unix u32 BE][year u16 BE][month][day][week]`（`0x1F1F`） | 无应答 | `year` 为十六进制大端整数（如 2026 写 `0x07EA`）；`week` 为 1 到 7；写入系统 POSIX RTC 与 `/sdcard/mp/clock.bin` |
 
 ---
 
-## 5. 上传状态机与流控
+## 4. 原生 BLE 原地固件自更新协议（`0x50..0x54`）
 
-```
-IDLE --0x10--> BOOK(校验 title/total、取槽、建 b<slot>.bin)
-     --0x16--> FONT(261696 B)
-     --0x30--> LOCK(4000 B)
-任一 ACTIVE --0x11/0x17/0x31--> 写数据
-任一 ACTIVE --0x12/0x18/0x32--> 校验，发布 DONE 或 0xAA，回到 IDLE
-任一 ACTIVE --断连或 60 s 无数据--> abort，回到 IDLE
-```
+本阅读固件支持通过 `0x50..0x54` 指令原地升级当前运行的第三方 App 槽，用户无需先恢复到原厂固件。该机制实现在 `main/mp_ota.h`、`main/mp_ota.c` 与 `main/mp_app.c` 中，绝不触碰 Bootloader、分区表、NVS、`otadata`、原厂固件槽与原厂字库区。
 
-- 同一时刻只允许一个上传会话。`0x10`、`0x16`、`0x30` 在别的会话中回 `0xFE`。
-- `0x11` 没有偏移字段。设备只能按 `off = written` 顺序写。丢一包不会表现为
-  `off != written`，而是最终 `written < total`。兜底是 `0x12` 的
-  `written == total` 和 `fstat` 大小核对。
-- 主机不会重传。短上传必须 abort，`0x12` 回 `0xFF`，不能把短书置为 DONE。
-- 60 s 无数据（`last_pkt_ms`）自动 abort。
-- 队列深 48。上传期间普通按键和场景路径不重绘、不采样电量、不自动锁屏。
-  BLE `0x40` 是例外，它直接 `debug_draw()` 出帧。
+### 4.1 暂存区布局
 
----
+暂存区位于原厂内置字库区（`0x480000..0x528884`）之后的 8 MiB Flash 未分配空白区内：
 
-## 6. 锁屏白名单
-
-`MP_SCREEN_LOCK` 时（`mp_app.c:2083-2113`）：
-
-| op | 行为 |
-|---|---|
-| `0x14 / 0x15 / 0x19 / 0x33 / 0x34 / 0x35` | 正常处理，只读或设置，不切屏 |
-| `0x21` | 只调用 `mp_app_flush_progress()`，回 `[0x21]`，不切屏、不刷新 |
-| `0x13 / 0x20 / 0x40 / 0x41` | 回 `0xFF`，不切屏、不点屏 |
-| 上传类（`0x10..0x12`、`0x16..0x18`、`0x1A`、`0x30..0x32`） | 失败。`0x10` 回 3 字节，`0x11/0x17` 回 `written=0`，`0x12` 回 6 字节失败，其余回 `[op][0xFF]` |
-
-理由是 GATT 为 `No_Security`，不能让任意对端在锁屏后 unlink 锁图或字库、
-压缩目录，或开始上传会话。
-
-两个例外在传输层就地处理，不经过白名单：
-
-- `0x42/0x43/0x44` 在 `0x331F` 写回调里直接回 GPIO5 电平，锁屏时仍可用。
-- `0xDD` 在 `0x1F1F` 上直接进时间回调，锁屏时仍会更新时间基准，但不重绘。
-
----
-
-## 7. 对时与走时
-
-请求写在 `0x1F1F`，共 10 B：
-
-```
-[0xDD][unix u32 BE][year u16 BE][month][day][week]
-```
-
-- `year` 是十进制年份的十六进制写法（2026 写作 `0x07EA`），不要按年号解释。
-- `week`：1=周一，7=周日。
-- `unix` 是本地时间当 UTC 的秒数。固件不做时区换算。
-- 设备记录 `time_base_unix` 和 `time_base_ms`，每秒用单调毫秒重算 `hour/min`。
-  跨 24:00 时按月份天数表和闰年进位 `day/month`，`week = week%7+1`。
-  不重算 `year`，每次连接 web 都会重发。
-- 未同步时默认 `2026-01-01 00:00:00`（周四），`time_valid=1`。
-  上电后从默认值开始走，屏幕不会永远停在 00:00。
-- 其他首字节（`0xE2`、`0xED`、`0xF3` 等）一律忽略。非法 month/day 丢弃。
-- `0xDD` 无应答。
-
----
-
-## 8. 通知
-
-| 通知 | 时机 |
-|---|---|
-| `0x11` 和 `0x17` 水位 | 每累计 256 B |
-| `0x12/0x18/0x30..0x35` 应答 | 处理完立即 |
-| `0x19` | 每次请求；连接后 2 s 主动一次 |
-| `0x15` | 三条背靠背，不插延时 |
-| `0x2A19` 电量 | app 每秒调用 publish；`mp_ble` 按“值变化或距上次 60 s”节流 |
-| `0x2A1F` 温度 | 同上，固定 25 |
-| 广播 Service Data | 电量变化时刷新，没有独立的 60 s 定时器 |
-
-原版 web 不订阅 `0x2A19` 和 `0x2A1F`，所以这些通知只影响第三方客户端。
-
----
-
-## 9. 已知限制与偏差
-
-| 编号 | 现象 | 证据与影响 |
+| 地址区间 | 用途 | 校验特征 |
 |---|---|---|
-| P1 | `0x33` 需要 MTU≥166。链路仍为 23 时设备回 `0xFE`，主机应显示“该链路不支持预览”。上传和阅读不受影响 | `mp_app.c:1998-2001`；Windows Chrome 若中央不协商，预览不可用 |
-| P5 | `0x10` 的 `title_len` 必须 ≥2，1 字节书名回 `0xFD`。这是参考行为，不是 bug | `mp_app.c:1618-1622` |
-| P6 | `0x11` 没有 offset，主机不重传，短上传只能 abort | `mp_app.c:1687-1719` |
-| P7 | `0x15` 没有 `0xFE` 忙状态，失败统一回 `[0x15][idx][0xFF]` | `mp_app.c:1807-1848` |
-| P8 | 锁屏下 `0x13/0x20/0x40/0x41` 与全部上传类都回失败，不只挡切屏 | `mp_app.c:2083-2113` |
-| P9 | 没有 OTA 或固件下载 op，`0x10..0x44` 之外的首字节被忽略 | `mp_ble.c:407-468` |
-| P10 | 设备信息与广播不含 MAC、SN、efuse；广播 MAC 字段恒 0 | `mp_ble.c:192-231`、`mp_ble.h:1-30` |
-| P11 | `0x40` 在 `uploading==1` 时没有专门互斥，仍会进入 DEBUG | `mp_app.c:2209-2219`；未上真机 |
+| `0x530000` | 暂存元数据头（4 KiB 扇区） | 魔数 `"MPOTASTG"`、格式版本、镜像总长与整包 SHA-256；启动会话前检查非 `0xFF` 且非该魔数的数据并拒绝覆写（`MP_ST_OTA_STAGE_DIRTY`），防止破坏未知数据 |
+| `0x540000..0x72FFFF` | 镜像本体暂存区（64 KiB 严格对齐） | 最大允许 `MP_OTA_MAX_IMAGE_SIZE = 0x1F0000`，同时运行时扫描分区表确保与所有已声明分区零重叠 |
 
-早期记录中的 P2（`0x2A19/0x2A1F` 没有通知）、P3（`0x32` 不校验 4000 B
-收满）、P4（`0x21` 不清 `pending_ok`）已修复，不再列为限制。
+### 4.2 命令规范
 
----
-
-## 10. 兼容性验收点
-
-按原版 web 的调用顺序：
-
-1. `filters=[{namePrefix:'MPP'}]` 能扫到 `MPP_E2S`。
-2. `0x221F/0x331F` 和 `0x1F10/0x1F1F` 都能 `getPrimaryService` 并
-   `startNotifications`。
-3. 连上 2 s 内收到 `0xDD` 对时、`0x19`、`0x14` 和逐槽 `0x15` 的回包。
-4. 上传一本 1 MB txt：`0x10 → 0x11×N → 0x12`，`dropped==0`，
-   `written` 单调到 total，成功后列表出现新书。
-5. `0x20` 打开书，设备进 READ；`0x21` 回 CLOCK 并保存进度。
-6. `0x33` 拿到 25 块 ×160 B（要求 MTU≥166）；无图也回全 0 块。
-7. `0x34` 读设置，`0x35` 开关蓝牙，广播随之开关。
-8. 锁屏时 `0x20/0x40/0x41/0x13` 全部失败，屏幕不变；`0x14/0x19` 正常；
-   `0x21` 只回包不切屏。
-9. `0x42/0x43/0x44` 回 GPIO5 电平，不改变引脚状态。
-10. `0xDD` 跨分钟和跨 24:00 时日期、星期正确进位。
+| Opcode | 名称 | 请求载荷 | 应答载荷 | 说明 |
+|---|---|---|---|---|
+| `0x50` | 查询 OTA 信息 | 无 | 基础 10 B + 可选扩展后缀：`[0x50][0x00][proto_ver=1][max_size u32 BE][slot][flags][batt_pct]` +（MTU 足够时追加）`[app_elf_sha256 32B][ver_len][version][proj_len][project]` | `flags` 位定义：bit 0 充电中，bit 1 暂存环境就绪，bit 2 另一槽为原厂固件 `paperang_e2`，bit 3 处于锁屏态，bit 4 具备背光硬件。锁屏态下允许只读查询 |
+| `0x51` | 启动 OTA 会话 | `[total_len u32 BE][sha256 32B]` | 成功：`6 B [0x51][0x00][chunk_max u16 BE][window u16 BE]`；失败：`2 B [0x51][st]` | 校验 `total_len`（64 KiB 到 `0x1F0000`）、电量（未充电需 >= 20%）、运行槽合法且非 `paperang_e2`、暂存区无脏数据；默认流控窗口 `window = 4096 B` |
+| `0x52` | 分片写入镜像 | `[off u24 BE][data 1..chunk_max]` | `6 B [0x52][st][written u32 BE]` | 严格要求 `off == written`（或对已收到的重传包幂等返回最新高水位）；每跨过 1 KiB、收到重复包或到达最后一字节即回发进度通知 |
+| `0x53` | 校验并原地刷写 | 无 | 成功先回 `2 B [0x53][0x00]` 后延时 350 ms 重启；失败回 `2 B [0x53][st]` 并中止 | 刷新尾部缓冲并执行 **5 重安全校验**：镜像总长一致、整包 SHA-256 匹配、`esp_image_verify` 合法、芯片型号与 `esp_app_desc_t.project_name == "miaopaper_e2_e2s"` 一致、当前未低电。随后停蓝牙、关屏幕、停背光、卸载 SD 卡，进入纯 IRAM 关中断与关 Cache 函数通过 Mask ROM SPI Flash 接口把 `0x540000` 覆写至当前第三方运行槽并逐字校验，完成后软复位 |
+| `0x54` | 中止 OTA | 无 | `2 B [0x54][0x00]` | 清理会话并释放物理按键屏蔽，不影响当前运行系统 |
 
 ---
 
-## 11. 验证状态
+## 5. 时间同步、通知与锁屏白名单
 
-本次实际运行：
+### 5.1 走时机制
 
-- `./tools/build.sh build` 输出 `Project build complete`，镜像 936,800 B
-  （0xe4b60）。ELF 中有 `ble_gattc_exchange_mtu` 和 `ble_att_clt_tx_mtu`，
-  说明 MTU 交换分支已编译。
-- `./sim/run.sh --check` 通过 25 帧、289 条文案。模拟器不编译 `mp_ble.c`，
-  只验证 UI 侧。
+- `0xDD` 收到的 `unix` 时间作为当前本地时间（固件不做时区转换），调用 `settimeofday()` 写入系统 POSIX RTC 并调用 `esp_sync_timekeeping_timers()` 锚定外部 32.768 kHz 晶振，同时原子落盘 `/sdcard/mp/clock.bin`（含按位反码与校验和）。
+- 走时主循环直接读取 POSIX 墙钟，支持跨轻睡与深睡不丢时间并按完整格里高利历自动计算闰年与年月日，仅当系统 RTC 异常时降级到单调毫秒差分。无历史时间与快照时默认从 `2026-01-01 00:00:00`（周四）起走。
 
-未运行：
+### 5.2 锁屏安全白名单
 
-- 真机 BLE 连接、原版 web tool、1 MB 上传、MTU 协商、`0x33` 回读、
-  `0xDD` 走时、锁屏白名单实测、`dropped==0`。
+处于 `MP_SCREEN_LOCK` 状态时，`mp_app_ble_req()` 强制执行应用层访问隔离：
 
-P1、P5..P11 来自静态代码阅读，不是实测结论。
+| 指令组 | 锁屏态处理行为 |
+|---|---|
+| `0x14`、`0x15`、`0x19`、`0x33`、`0x34`、`0x35`、`0x50` | 正常放行只读查询与设置写，不解锁也不点亮屏幕 |
+| `0x21` | 仅落盘当前阅读进度并回 `[0x21]`，不切屏不刷新 |
+| `0x51..0x54` | 拒绝写入或执行 OTA，立即返回 `[op][MP_ST_OTA_LOCKED(0x16)]` |
+| `0x10..0x13`、`0x16..0x18`、`0x1A`、`0x20`、`0x30..0x32`、`0x40`、`0x41` | 按各自失败报文格式立即拒绝（`0x10` 回 4 B `[0x10][0xFF][0xFF][0xFF]`；`0x11`、`0x17` 回 `written=0`；`0x12` 回 7 B 失败；其余回 `[op][0xFF]`），确保客户端立即感知而不死等超时 |
+| `0x42..0x44`、`0xDD` | 在 BLE 回调层就地处理，不切屏也不重绘 |
+
+### 5.3 自动化回归验证范围
+
+- **本机回归已覆盖（`sim_fw_regress`）**：动态书库 20 本扩容与 `0x14`/`0x15`/`0x1A`/`0x13` 扩展索引操作（`T03`、`T04`）、锁屏图写入回读与逐像素映射（`T05`）、锁屏白名单隔离（`T07`）、原生 OTA 完整真包 `0x50..0x54` 链路与 9 项拦截矩阵（`T11`、`T12`）、蓝牙关闭重开与连接态停栈状态回退（`T18`）。
+- **需真机验证项**：原版客户端浏览器链路兼容、长传吞吐 `dropped==0`、手机 App 对广播名 `MPP_E2S` 的二次扫描发现与实际射频交互。

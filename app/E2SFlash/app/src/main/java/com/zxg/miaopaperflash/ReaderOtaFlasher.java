@@ -62,6 +62,14 @@ final class ReaderOtaFlasher {
     static final int ST_BUSY = 0xFE;
     static final int ST_FAIL = 0xFF;
 
+    static final int REASON_OK = 0;
+    static final int REASON_BAD_SLOT = 1;
+    static final int REASON_SEC_OR_ENC = 2;
+    static final int REASON_FLASH_TOO_SMALL = 3;
+    static final int REASON_PART_OVERLAP = 4;
+    static final int REASON_FLASH_READ_ERR = 5;
+    static final int REASON_STAGE_NON_BLANK = 6;
+
     private static final long IO_TIMEOUT_MS = 5_000;
     private static final long INFO_TIMEOUT_MS = 4_000;
     private static final long BEGIN_TIMEOUT_MS = 18_000;
@@ -69,7 +77,7 @@ final class ReaderOtaFlasher {
     private static final long DIRECT_CONNECT_TIMEOUT_MS = 10_000;
     private static final long FALLBACK_CONNECT_TIMEOUT_MS = 20_000;
     private static final long REBOOT_VERIFY_TIMEOUT_MS = 50_000;
-    private static final long WINDOW_WAIT_TIMEOUT_MS = 2_500;
+    private static final long WINDOW_WAIT_TIMEOUT_MS = 1_500;
     private static final long RECONNECT_COOLDOWN_MS = 600;
 
     private static volatile long lastCloseMs = 0L;
@@ -99,9 +107,13 @@ final class ReaderOtaFlasher {
         final byte[] appElfSha256;
         final String version;
         final String project;
+        final int stageReason;
+        final int flashMb;
+        final byte[] stageHead;
 
         DeviceInfo(int protoVer, int maxSize, int runningSlot, int flags, int battPct,
-                   byte[] appElfSha256, String version, String project) {
+                   byte[] appElfSha256, String version, String project,
+                   int stageReason, int flashMb, byte[] stageHead) {
             this.protoVer = protoVer;
             this.maxSize = maxSize;
             this.runningSlot = runningSlot;
@@ -110,6 +122,9 @@ final class ReaderOtaFlasher {
             this.appElfSha256 = appElfSha256;
             this.version = version;
             this.project = project;
+            this.stageReason = stageReason;
+            this.flashMb = flashMb;
+            this.stageHead = stageHead;
         }
 
         boolean charging() { return (flags & (1 << 0)) != 0; }
@@ -140,8 +155,10 @@ final class ReaderOtaFlasher {
                 throw new IOException("阅读器已锁屏，请先解锁");
             }
             if (!info.stageOk()) {
-                AppLog.w(TAG, "暂存区未就绪 flags=0x" + String.format(Locale.US, "%02X", info.flags));
-                throw new IOException("暂存区未就绪，无法更新");
+                AppLog.w(TAG, String.format(Locale.US,
+                        "暂存区未就绪 flags=0x%02X reason=%d flashMb=%d head=%s",
+                        info.flags, info.stageReason, info.flashMb, formatHex4(info.stageHead)));
+                throw new IOException(stageNotReadyMessage(info));
             }
             if (firmware.length > info.maxSize) {
                 AppLog.w(TAG, "固件超限 fw=" + firmware.length + " maxSize=" + info.maxSize);
@@ -239,6 +256,9 @@ final class ReaderOtaFlasher {
         byte[] elfSha = null;
         String version = "";
         String project = "";
+        int stageReason = -1;
+        int flashMb = 0;
+        byte[] stageHead = null;
         int pos = 10;
         if (rsp.length >= pos + 32) {
             elfSha = Arrays.copyOfRange(rsp, pos, pos + 32);
@@ -254,15 +274,54 @@ final class ReaderOtaFlasher {
                 int plen = rsp[pos++] & 0xFF;
                 if (pos + plen <= rsp.length) {
                     project = new String(rsp, pos, plen, StandardCharsets.US_ASCII);
+                    pos += plen;
                 }
             }
+            if (pos + 6 <= rsp.length) {
+                stageReason = rsp[pos++] & 0xFF;
+                flashMb = rsp[pos++] & 0xFF;
+                stageHead = Arrays.copyOfRange(rsp, pos, pos + 4);
+            }
         }
-        DeviceInfo info = new DeviceInfo(protoVer, maxSize, runningSlot, flags, battPct, elfSha, version, project);
+        DeviceInfo info = new DeviceInfo(protoVer, maxSize, runningSlot, flags, battPct,
+                elfSha, version, project, stageReason, flashMb, stageHead);
         AppLog.i(TAG, String.format(Locale.US,
-                "OP_INFO protoVer=%d maxSize=%d slot=%d flags=0x%02X(chg=%s,stageOk=%s,locked=%s) batt=%d%% project=%s version=%s elf=%s",
+                "OP_INFO protoVer=%d maxSize=%d slot=%d flags=0x%02X(chg=%s,stageOk=%s,locked=%s) batt=%d%% project=%s version=%s elf=%s reason=%d flashMb=%d head=%s",
                 protoVer, maxSize, runningSlot, flags, info.charging(), info.stageOk(), info.locked(),
-                battPct, project, version, AppLog.shortHex(elfSha, 8)));
+                battPct, project, version, AppLog.shortHex(elfSha, 8),
+                stageReason, flashMb, formatHex4(stageHead)));
         return info;
+    }
+
+    private static String formatHex4(byte[] b) {
+        if (b == null || b.length < 4) {
+            return "--";
+        }
+        return String.format(Locale.US, "%02X %02X %02X %02X",
+                b[0] & 0xFF, b[1] & 0xFF, b[2] & 0xFF, b[3] & 0xFF);
+    }
+
+    private static String stageNotReadyMessage(DeviceInfo info) {
+        switch (info.stageReason) {
+            case REASON_BAD_SLOT:
+                return "当前运行槽位异常，不支持原地更新";
+            case REASON_SEC_OR_ENC:
+                return "设备启用了安全启动或 Flash 加密，不支持原地更新";
+            case REASON_FLASH_TOO_SMALL:
+                return info.flashMb > 0
+                        ? "Flash 容量不足 8 MB（检测到 " + info.flashMb + " MB），不支持原地更新"
+                        : "Flash 容量不足 8 MB，不支持原地更新";
+            case REASON_PART_OVERLAP:
+                return "暂存区与 Flash 分区表重叠";
+            case REASON_FLASH_READ_ERR:
+                return "读取 Flash 暂存区失败";
+            case REASON_STAGE_NON_BLANK:
+                return (info.stageHead != null && info.stageHead.length >= 4)
+                        ? "暂存区 0x530000 存在未知数据（" + formatHex4(info.stageHead) + "）"
+                        : "暂存区 0x530000 存在未知非空数据";
+            default:
+                return "暂存区未就绪，无法更新";
+        }
     }
 
     private static int[] sendBegin(Session session, int totalLen, byte[] sha256) throws IOException {
@@ -310,12 +369,16 @@ final class ReaderOtaFlasher {
             int[] stAck = drainDataNotifies(session, acked);
             if (stAck[0] == ST_SEQ) {
                 retries++;
-                AppLog.w(TAG, "收到 ST_SEQ 错序重同步 sent=" + sent + " -> offset=" + stAck[1] + " (retry " + retries + ")");
+                // 吞掉窗口内排队到达的同一批过期 ST_SEQ 通知，仅回退重发一次，避免连续退回雪崩。
+                sleepInterruptedly(40L);
+                int[] drained = drainDataNotifies(session, stAck[1]);
+                int resyncOff = Math.max(stAck[1], drained[1]);
+                AppLog.w(TAG, "收到 ST_SEQ 错序重同步 sent=" + sent + " -> offset=" + resyncOff + " (retry " + retries + ")");
                 if (retries > 24) {
                     throw new IOException("蓝牙传输连续丢包过多，请靠近设备后重试");
                 }
-                acked = stAck[1];
-                sent = stAck[1];
+                acked = resyncOff;
+                sent = resyncOff;
             } else {
                 acked = stAck[1];
             }
@@ -372,12 +435,15 @@ final class ReaderOtaFlasher {
                     }
                 } else if (parsed[0] == ST_SEQ) {
                     retries++;
-                    AppLog.w(TAG, "窗口阻塞期收到 ST_SEQ sent=" + sent + " -> offset=" + parsed[1] + " (retry " + retries + ")");
+                    sleepInterruptedly(40L);
+                    int[] drained = drainDataNotifies(session, parsed[1]);
+                    int resyncOff = Math.max(parsed[1], drained[1]);
+                    AppLog.w(TAG, "窗口阻塞期收到 ST_SEQ sent=" + sent + " -> offset=" + resyncOff + " (retry " + retries + ")");
                     if (retries > 24) {
                         throw new IOException("蓝牙传输连续丢包过多，请靠近设备后重试");
                     }
-                    acked = parsed[1];
-                    sent = parsed[1];
+                    acked = resyncOff;
+                    sent = resyncOff;
                 } else {
                     AppLog.w(TAG, "设备写入暂存区失败 st=0x" + String.format(Locale.US, "%02X", parsed[0]));
                     throw new IOException("设备写入暂存区失败：" + statusMessage(parsed[0]));
@@ -561,6 +627,11 @@ final class ReaderOtaFlasher {
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    gatt.setPreferredPhy(BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_OPTION_NO_PREFERRED);
+                }
                 AppLog.i(TAG, "OTA GATT 就绪 mtu=" + mtu);
             }
         }

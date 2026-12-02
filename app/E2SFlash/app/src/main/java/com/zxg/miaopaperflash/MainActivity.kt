@@ -612,7 +612,11 @@ class MainActivity : ComponentActivity() {
         AppLog.i("FLASH", "runFlash 结果 outcome=${result.outcome} detail=${result.detail}")
         return when (result.outcome) {
             A5Protocol.Outcome.FLASHED_BOOTED ->
-                UiState(title = result.detail, tone = Tone.SUCCESS)
+                UiState(
+                    title = "刷入完成",
+                    detail = result.detail.ifEmpty { "请等待重启" },
+                    tone = Tone.SUCCESS,
+                )
             A5Protocol.Outcome.FLASHED_BOOT_UNVERIFIED ->
                 UiState(title = "未确认启动", detail = result.detail, tone = Tone.WARNING)
             else -> UiState(title = "刷入失败", detail = result.detail, tone = Tone.ERROR)

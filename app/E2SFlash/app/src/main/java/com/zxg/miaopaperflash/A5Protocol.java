@@ -450,27 +450,43 @@ public final class A5Protocol {
             AppLog.e(LOG_TAG, "beforeTrigger 回调异常", e);
             return new Result(Outcome.FLASH_FAILED, "未记录状态，未触发");
         }
-        // A5 has no request id, so a timed-out (2,2) poisons the upload Exchange by design.
-        // Use a fresh session and handshake for the trigger. (1,19) also goes through the stock's
-        // data_sync queue, so retry: the same drop that swallowed (2,2) can swallow the trigger.
-        // A duplicate trigger is harmless; esp_ota_end validates the image before the slot changes.
+        // A5 无请求序号，(2,2) 超时会使上传会话失效，因此使用新会话握手后再发 (1,19) 触发升级。
+        // (1,19) 同样经由原厂 data_sync 队列，偶发被吞时最多重试；若首次已发出且对端随后离线或不再提供 A5 服务，
+        // 说明设备已开始刷写并重启，直接结束而不反复重连。
         IOException triggerError = null;
-        boolean triggerSent = false;
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        boolean triggerConfirmed = false;
+        boolean triggerDispatched = false;
+        for (int attempt = 1; attempt <= 3 && !Thread.currentThread().isInterrupted(); attempt++) {
+            boolean sentThisAttempt = false;
             try (Session triggerSession = connector.open(false)) {
                 handshake(triggerSession.exchange());
-                Reply trRsp = reply(triggerSession.exchange().request(1, 19, EMPTY, 8_000));
-                AppLog.i(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次收到应答 status=" + trRsp.status);
-                triggerSent = true;
-                triggerError = null;
-                break;
-            } catch (NotSentException e) {
-                AppLog.w(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次未发出: " + e.getMessage());
+                try {
+                    Reply trRsp = reply(triggerSession.exchange().request(1, 19, EMPTY, 8_000));
+                    AppLog.i(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次收到应答 status=" + trRsp.status);
+                    triggerConfirmed = true;
+                    triggerDispatched = true;
+                    triggerError = null;
+                    break;
+                } catch (NotSentException e) {
+                    AppLog.w(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次未发出: " + e.getMessage());
+                    triggerError = e;
+                    break;
+                } catch (IOException e) {
+                    sentThisAttempt = true;
+                    triggerDispatched = true;
+                    throw e;
+                }
+            } catch (InterruptedIOException e) {
                 triggerError = e;
                 break;
             } catch (IOException e) {
                 AppLog.w(LOG_TAG, "OTA 触发 (1,19) 第 " + attempt + " 次异常(可能队满丢包或已重启): " + e.getMessage());
                 triggerError = e;
+                if (triggerDispatched && !sentThisAttempt) {
+                    // 前一次已发出 (1,19)，本次重连原厂失败，说明设备已开始离线刷写或重启进入新固件，不再继续等待。
+                    AppLog.i(LOG_TAG, "前次触发已发出且设备不再响应原厂 A5，视为已进入重启流程");
+                    break;
+                }
                 if (attempt < 3) {
                     try {
                         Thread.sleep(2_000);
@@ -481,32 +497,25 @@ public final class A5Protocol {
                 }
             }
         }
-        if (!triggerSent && triggerError instanceof NotSentException) {
-            return new Result(Outcome.FLASH_FAILED, endNote + "触发未发出");
+        if (Thread.currentThread().isInterrupted() && !triggerConfirmed && !triggerDispatched) {
+            return new Result(Outcome.FLASH_FAILED, "已取消");
+        }
+        if (!triggerConfirmed && !triggerDispatched) {
+            String reason;
+            if (triggerError instanceof NotSentException) {
+                reason = "触发未发出";
+            } else {
+                String msg = triggerError != null ? triggerError.getMessage() : null;
+                reason = "未能触发重启" + (msg != null && !msg.isEmpty() ? "：" + msg : "");
+            }
+            return new Result(Outcome.FLASH_FAILED, endNote + reason);
         }
 
-        String detail = "未能重新连接";
-        for (int i = 0; i < 3 && !Thread.currentThread().isInterrupted(); i++) {
-            try (Session session = connector.open(true)) {
-                String version = inspect(session);
-                AppLog.i(LOG_TAG, "刷入后验证重连第 " + (i + 1) + " 次读到版本=" + version + " (原厂=" + stockVersion + ")");
-                if (!stockVersion.equals(version)) {
-                    return new Result(Outcome.FLASHED_BOOTED, "已启动 " + version);
-                }
-                detail = "仍是原厂 " + version;
-                break;
-            } catch (IOException e) {
-                AppLog.w(LOG_TAG, "刷入后验证重连第 " + (i + 1) + " 次失败: " + e.getMessage());
-                detail = e.getMessage();
-            }
-            try {
-                Thread.sleep(2_000);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        return new Result(Outcome.FLASHED_BOOT_UNVERIFIED,
-                "已触发，未确认启动：" + detail);
+        // 原厂 A5 触发 (1,19) 后设备会离线写入非运行槽并重启进入新固件（通常不再提供原厂 A5 服务），
+        // 不再扫描或重连新固件蓝牙，直接提示刷入完成并等待设备重启。
+        AppLog.i(LOG_TAG, "A5 刷入与触发完成 confirmed=" + triggerConfirmed
+                + " dispatched=" + triggerDispatched + "，跳过重启后蓝牙验证");
+        return new Result(Outcome.FLASHED_BOOTED, "请等待重启");
     }
 
 

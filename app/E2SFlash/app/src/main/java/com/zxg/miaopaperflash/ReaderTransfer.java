@@ -233,8 +233,8 @@ final class ReaderTransfer {
     private static void streamBookData(Session s, byte[] data, Listener listener) throws IOException {
         int total = data.length;
         int chunkMax = Math.max(16, Math.min(243, s.mtu - 4));
-        // 固件收包队列深 48：把在途窗口控制在 16 包 / 4 KiB 以内，杜绝队列溢出丢包。
-        int windowBytes = Math.min(4096, Math.max(chunkMax * 4, chunkMax * 16));
+        // 固件收包队列深 64 并配 4 KiB SD 写缓冲：将窗口放宽到 8 KiB，充分发挥 DLE/2M PHY 吞吐。
+        int windowBytes = Math.min(8192, Math.max(chunkMax * 8, chunkMax * 32));
         AppLog.i(TAG, "传书流控参数 mtu=" + s.mtu + " chunkMax=" + chunkMax + " windowBytes=" + windowBytes);
 
         int sent = 0;
@@ -502,6 +502,11 @@ final class ReaderTransfer {
                 }
                 perform(Stage.CCCD, IO_TIMEOUT_MS, () -> writeCccd(cccd));
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    gatt.setPreferredPhy(BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_LE_2M_MASK,
+                            BluetoothDevice.PHY_OPTION_NO_PREFERRED);
+                }
                 AppLog.i(TAG, "传输 GATT 就绪 mtu=" + mtu + " rxtx=" + (rxtxChr != null));
             }
         }

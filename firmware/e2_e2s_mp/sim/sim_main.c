@@ -131,6 +131,14 @@ static void fx_backlight(mp_ui_state_t *st)
     st->bl_level = 2;
 }
 
+static void fx_read_stats(mp_ui_state_t *st)
+{
+    base_state(st, MP_SCREEN_READ_STATS);
+    left_text(st, "阅读统计", MP_STR_UTF8);
+    st->read_mins = 128;
+    st->read_chars = 36800;
+}
+
 static void fx_backlight_popup(mp_ui_state_t *st)
 {
     read_common(st, 2, MP_ENC_GB2312, 0);
@@ -450,6 +458,7 @@ static const fixture_t k_fixtures[] = {
     { "settings_scroll", MP_SCREEN_SETTINGS, 0,           fx_settings_sel7 },
     { "settings_e2",     MP_SCREEN_SETTINGS, 0,           fx_settings_e2 },
     { "backlight",       MP_SCREEN_BACKLIGHT, 0,          fx_backlight },
+    { "read_stats",      MP_SCREEN_READ_STATS, 0,         fx_read_stats },
     { "backlight_popup", MP_SCREEN_READ,      0,          fx_backlight_popup },
     { "charge_popup",    MP_SCREEN_READ,      0,          fx_charge_popup },
     { "book_info",       MP_SCREEN_BOOK_INFO, 0,          fx_book_info },

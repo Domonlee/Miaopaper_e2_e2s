@@ -50,7 +50,11 @@ typedef struct {
     uint32_t cpu_stalled_mask;
     bool icache_disabled;
     bool dcache_disabled;
-    bool rom_flash_unlocked;
+    bool iram_os_installed;
+    uint32_t iram_erase_bytes;
+    uint32_t iram_block_erase_count;
+    uint32_t iram_sector_erase_count;
+    uint32_t iram_write_count;
     uint32_t rom_erase_count;
     uint32_t rom_write_count;
 } sim_iram_audit_t;
@@ -88,6 +92,12 @@ void sim_hal_sleep_advance_ms(uint64_t delta_ms);
 uint64_t sim_hal_rtc_unix_ms(void);
 void sim_hal_set_rtc_unix_ms(uint64_t unix_ms);
 
+/* 时钟同步与慢时钟兜底动作计数器（供回归检验杜绝双重同步与无晶振回退保护）。 */
+void sim_hal_clock_counters_reset(void);
+uint32_t sim_hal_time_sync_calls(void);
+uint32_t sim_hal_set_time_from_rtc_calls(void);
+uint32_t sim_hal_rc_fast_ensure_calls(void);
+
 /* 跨重启持久化/恢复 RTC_DATA_ATTR 段（mp_sim_rtc）及墙上时间。 */
 int sim_hal_rtc_save(const char *path);
 int sim_hal_rtc_load(const char *path);
@@ -115,10 +125,12 @@ void sim_hal_set_charging(bool charging, bool fire_irq);
 
 /* ---- 背光（E2S/E2） ------------------------------------------------- */
 void sim_hal_set_backlight_hw(bool supported);
+void sim_hal_set_backlight_probe_fail_once(bool fail);
 bool sim_hal_backlight_is_suspended(void);
 uint8_t sim_hal_backlight_hw_level(void);
 uint32_t sim_hal_backlight_set_calls(void);
 uint32_t sim_hal_backlight_suspend_calls(void);
+bool sim_hal_backlight_hint_present(void);
 
 /* ---- 显示屏 --------------------------------------------------------- */
 void sim_hal_set_display_ready(bool ready);
@@ -148,6 +160,7 @@ uint32_t sim_hal_ble_shutdown_calls(void);
 
 /* ---- Flash / 分区 / 镜像 / 安全红线 --------------------------------- */
 uint8_t *sim_hal_flash_raw(void);
+void sim_hal_set_flash_sizes(uint32_t cfg_size, uint32_t phys_size);
 void sim_hal_flash_set_running_slot(unsigned slot); /* 0=ota_0, 1=ota_1 */
 void sim_hal_flash_set_app_desc(const char *project, const char *version,
                                 const char *date, const char *time_str);

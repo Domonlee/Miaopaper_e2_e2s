@@ -25,14 +25,17 @@
 #include "display.h"
 #include "driver/gpio.h"
 #include "esp_app_format.h"
+#include "esp_flash.h"
 #include "esp_flash_partitions.h"
 #include "esp_image_format.h"
 #include "esp_ota_ops.h"
+#include "esp_rom_spiflash.h"
 #include "esp_sleep.h"
 #include "input.h"
 #include "mp_app.h"
 #include "mp_backlight.h"
 #include "mp_ble.h"
+#include "mp_hints.h"
 #include "mp_ota.h"
 #include "mp_store.h"
 #include "mp_toc.h"
@@ -354,15 +357,15 @@ static void test_t01_boot_about_and_hw_adapt(void)
     CHECK(sim_hal_display_frames() >= 1u);
     CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
 
-    /* 时钟屏按左键进设置，核验 E2S 具备 8 行（含阅读方向与背光项）。 */
+    /* 时钟屏按左键进设置，核验 E2S 具备 9 行（含阅读方向、背光与阅读统计项）。 */
     press_click(KEY_PREV);
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
     mp_ui_state_t ui;
     CHECK(mp_app_view(&ui));
-    CHECK_EQ_U(ui.row_count, 8u);
+    CHECK_EQ_U(ui.row_count, 9u);
 
-    /* 移到第 6 行（关于）并确认进入，校验版本号与构建日期格式化为 YYYY-MM-DD。 */
-    for (int i = 0; i < 6; i++) {
+    /* 移到第 7 行（关于）并确认进入，校验版本号与构建日期格式化为 YYYY-MM-DD。 */
+    for (int i = 0; i < 7; i++) {
         press_click(KEY_NEXT);
     }
     press_ok_single();
@@ -390,7 +393,7 @@ static void test_t01b_e2_no_backlight_and_storage_err(void)
     CHECK_EQ_U(mp_app_state.has_backlight, 0u);
     CHECK_EQ_U(mp_settings.ble_enabled, 1u);
 
-    /* 恢复 SD 在线，按 OK 键触发错误页重试应正常回到 CLOCK 且设置页为 7 行。 */
+    /* 恢复 SD 在线，按 OK 键触发错误页重试应正常回到 CLOCK 且设置页为 8 行。 */
     sim_hal_set_sd_ok(true);
     press_ok_single();
     CHECK_EQ_U(mp_app_state.storage_ok, 1u);
@@ -400,7 +403,7 @@ static void test_t01b_e2_no_backlight_and_storage_err(void)
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
     mp_ui_state_t ui;
     CHECK(mp_app_view(&ui));
-    CHECK_EQ_U(ui.row_count, 7u);
+    CHECK_EQ_U(ui.row_count, 8u);
     CHECK(strcmp(ui.row[3].label, "阅读方向") == 0);
 
     /* 无背光机型长按胶囊菜单键（FUNC）绝不能弹出背光浮窗。 */
@@ -621,9 +624,29 @@ static void test_t03_ebook_toc_read_lifecycle(void)
     press_click(KEY_FUNC);
     press_ok_single();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_TOC_EMPTY);
-    /* 在空目录页按确认键一键跳转到进度跳转页 */
+    /* 在空目录页按确认键一键跳转到进度跳转页，校验 1% 颗粒度步进与 0%/100% 夹紧 */
     press_ok_single();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_JUMP);
+    CHECK_EQ_U(mp_app_state.jump_pct, 0u);
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.jump_pct, 0u);
+    press_click(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.jump_pct, 1u);
+    press_click(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.jump_pct, 2u);
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.jump_pct, 1u);
+    mp_app_state.jump_pct = 99;
+    press_click(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.jump_pct, 100u);
+    press_click(KEY_NEXT);
+    CHECK_EQ_U(mp_app_state.jump_pct, 100u);
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.jump_pct, 99u);
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+    CHECK_EQ_U(mp_app_state.char_pos,
+               (uint32_t)(((uint64_t)mp_app_state.book_len * 99u) / 100u));
 
     /* 6) 通过 BLE 0x13 删除中文书 -> 校验 toc0.bin 一并被删除，再发 0x1A 压缩目录 */
     sim_hal_ble_clear_tx();
@@ -1108,8 +1131,8 @@ static void t08_boot2a_short_press_rejected(const char *rtc_file)
     /* 模拟深睡过去 2 小时 3 分钟 */
     sim_hal_sleep_advance_ms((2ULL * 3600ULL + 3ULL * 60ULL) * 1000ULL);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    /* 短按或不足 1 秒误触：OK 仅按 300 ms（< MP_WAKE_HOLD_MS=540 ms） */
-    sim_hal_set_ok_hold_ms(300u);
+    /* 短按或极短误触：OK 仅按 120 ms（< MP_WAKE_HOLD_MS=240 ms） */
+    sim_hal_set_ok_hold_ms(120u);
 
     int trap = setjmp(*sim_hal_trap_buf());
     if (trap == 0) {
@@ -1129,13 +1152,13 @@ static void t08_boot2a_short_press_rejected(const char *rtc_file)
 
 static void t08_boot2b_long_hold_wake_and_clock(const char *rtc_file)
 {
-    /* 全新进程再次唤醒：持续按住 OK 满 1 秒（在 early_wake_check 中按满 540 ms，无需松手即唤醒）。 */
+    /* 全新进程再次唤醒：持续按住 OK 超过唤醒窗口（在 early_wake_check 中按满 240 ms，无需松手即唤醒）。 */
     sim_hal_init();
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     /* 推进 2 小时 3 分钟（从 2026-02-28 23:58:42+ -> 2026-03-01 02:01+，周日） */
     sim_hal_sleep_advance_ms((2ULL * 3600ULL + 3ULL * 60ULL) * 1000ULL);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(1500u); /* 按满 540 ms 时仍未松手即刻唤醒 */
+    sim_hal_set_ok_hold_ms(1500u); /* 按满 MP_WAKE_HOLD_MS 时仍未松手即刻唤醒 */
 
     mp_app_early_wake_check();
     mp_app_boot();
@@ -1430,17 +1453,20 @@ static void test_t11_native_ble_ota_full_real_image(void)
     CHECK(sim_hal_display_asleep());
     CHECK(sim_hal_backlight_is_suspended());
 
-    /* 审计 IRAM 自刷写硬件操作完备性 */
+    /* 审计 IRAM 自刷写硬件操作完备性（禁止调用 esp_rom_spiflash_*，强制走 IDF 同源 chip_drv） */
     const sim_iram_audit_t *ia = sim_hal_iram_audit();
     CHECK(ia->intr_disabled);
     CHECK(ia->wdt_disabled[0] && ia->wdt_disabled[1] && ia->wdt_disabled[2]);
     CHECK((ia->cpu_reset_mask & (1u << 1)) != 0);
     CHECK((ia->cpu_stalled_mask & (1u << 1)) != 0);
     CHECK(ia->icache_disabled && ia->dcache_disabled);
-    CHECK(ia->rom_flash_unlocked);
+    CHECK(ia->iram_os_installed);
+    CHECK_EQ_U(ia->rom_erase_count, 0u);
+    CHECK_EQ_U(ia->rom_write_count, 0u);
     uint32_t expect_sectors = ((uint32_t)img_len + 0xFFFu) / 0x1000u;
-    CHECK_EQ_U(ia->rom_erase_count, expect_sectors);
-    CHECK_EQ_U(ia->rom_write_count, expect_sectors);
+    CHECK_EQ_U(ia->iram_erase_bytes, expect_sectors * 0x1000u);
+    CHECK(ia->iram_block_erase_count >= 1u);
+    CHECK_EQ_U(ia->iram_write_count, expect_sectors);
 
     /* 终极字节级安全校验：运行槽 100% 匹配新包，全部禁写区 0 字节被改动！ */
     CHECK_EQ_U(sim_hal_flash_guard_violations(), 0u);
@@ -1488,7 +1514,7 @@ static void test_t12_ota_security_rejections(void)
     memset(fl + MP_OTA_STAGE_HDR_ADDR, 0xFF, 0x1000u);
     memset(fl + MP_OTA_STAGE_DATA_ADDR, 0xFF, 0x20000u);
 
-    /* 3) 乱序/跳跃偏移必须返回 MP_ST_OTA_SEQ，且不推进水位 */
+    /* 3) 乱序/跳跃偏移必须返回 MP_ST_OTA_SEQ，且不推进水位；验证 BLE 150 ms 节流与跨步清除 */
     CHECK_EQ_U(mp_ota_begin((uint32_t)img_len, sha, 80, true, false), MP_ST_OK);
     uint32_t w = 0;
     CHECK_EQ_U(mp_ota_write(0, img, 128u, &w), MP_ST_OK);
@@ -1498,6 +1524,35 @@ static void test_t12_ota_security_rejections(void)
     CHECK_EQ_U(mp_ota_write(64u, img + 64u, 128u, &w), MP_ST_OTA_SEQ);
     CHECK_EQ_U(w, 128u);
     mp_ota_abort();
+
+    /* BLE 通道验证 8192 B 窗口与 ST_SEQ 节流：先恢复充足电量并清 tx，再检查回包窗口及 150 ms 节流 */
+    sim_hal_set_battery(80, 4000, true, false);
+    sim_hal_ble_clear_tx();
+    ble_send(MP_OP_OTA_BEGIN, (uint8_t[]){
+        (uint8_t)((img_len >> 24) & 0xFFu), (uint8_t)((img_len >> 16) & 0xFFu),
+        (uint8_t)((img_len >> 8) & 0xFFu), (uint8_t)(img_len & 0xFFu),
+        sha[0], sha[1], sha[2], sha[3], sha[4], sha[5], sha[6], sha[7],
+        sha[8], sha[9], sha[10], sha[11], sha[12], sha[13], sha[14], sha[15],
+        sha[16], sha[17], sha[18], sha[19], sha[20], sha[21], sha[22], sha[23],
+        sha[24], sha[25], sha[26], sha[27], sha[28], sha[29], sha[30], sha[31]
+    }, 36u);
+    CHECK_EQ_U(sim_hal_ble_tx_count(), 1u);
+    CHECK_EQ_U(sim_hal_ble_tx_at(0)->data[1], MP_ST_OK);
+    CHECK_EQ_U(((uint32_t)sim_hal_ble_tx_at(0)->data[4] << 8) | sim_hal_ble_tx_at(0)->data[5], 8192u);
+    uint8_t ooo[3 + 64];
+    ooo[0] = 0; ooo[1] = 0x02; ooo[2] = 0;
+    memcpy(ooo + 3, img + 512, 64u);
+    sim_hal_ble_clear_tx();
+    sim_hal_advance_ms(20u); /* 避免停留在 boot 后 0 ms（s_ota_seq_last_ms 判零保护会推后） */
+    ble_send(MP_OP_OTA_DATA, ooo, sizeof(ooo));
+    ble_send(MP_OP_OTA_DATA, ooo, sizeof(ooo));
+    ble_send(MP_OP_OTA_DATA, ooo, sizeof(ooo));
+    CHECK_EQ_U(sim_hal_ble_tx_count(), 1u);
+    CHECK_EQ_U(sim_hal_ble_tx_at(0)->data[1], MP_ST_OTA_SEQ);
+    sim_hal_advance_ms(200u);
+    ble_send(MP_OP_OTA_DATA, ooo, sizeof(ooo));
+    CHECK_EQ_U(sim_hal_ble_tx_count(), 2u);
+    ble_send(MP_OP_OTA_ABORT, NULL, 0);
 
     /* 4) 整包 SHA-256 故意传错 -> verify 拦截返回 MP_ST_OTA_SHA_MISMATCH */
     uint8_t bad_sha[32];
@@ -1581,9 +1636,9 @@ static void test_t13_restore_stock_flow_and_safety(void)
     };
     sim_hal_flash_set_write_guard(allow, 1);
 
-    /* 进入设置 -> 第 7 项（恢复原厂固件） -> 单击 OK 进确认页 */
+    /* 进入设置 -> 第 8 项（恢复原厂固件） -> 单击 OK 进确认页 */
     press_click(KEY_PREV);
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         press_click(KEY_NEXT);
     }
     press_ok_single();
@@ -2598,12 +2653,12 @@ static void t20_step1_lock_deep_sleep_with_bl(const char *rtc_file)
 
 static void t20_step2a_short_hold_keeps_bl_off(const char *rtc_file)
 {
-    /* 短按误触 300 ms（< MP_WAKE_HOLD_MS=540）：直接回到深睡且背光保持熄灭 */
+    /* 短按误触 120 ms（< MP_WAKE_HOLD_MS=240）：直接回到深睡且背光保持熄灭 */
     sim_hal_init();
     sim_hal_set_backlight_hw(true);
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
     sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
-    sim_hal_set_ok_hold_ms(300u);
+    sim_hal_set_ok_hold_ms(120u);
 
     int trap = setjmp(*sim_hal_trap_buf());
     if (trap == 0) {
@@ -2617,10 +2672,28 @@ static void t20_step2a_short_hold_keeps_bl_off(const char *rtc_file)
     sim_hal_shutdown();
 }
 
-static void t20_step2b_long_hold_prelights_bl_before_release(const char *rtc_file)
+static void t20_step2c_exact_hold_wakes(const char *rtc_file)
 {
-    /* 持续按住 ○ 1500 ms（> MP_WAKE_HOLD_MS）：early_wake_check 返回瞬间尚未松手也不等 boot，
-     * 背光应已立即点亮到 2 档！ */
+    /* 刚好按满 MP_WAKE_HOLD_MS（540 ms）即稳定放行唤醒；早检阶段禁止抢跑访问 I2C，交由 boot 稳压后亮灯 */
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(MP_WAKE_HOLD_MS);
+
+    mp_app_early_wake_check();
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK_EQ_U(sim_hal_backlight_set_calls(), 0u);
+
+    mp_app_boot();
+    CHECK(!sim_hal_backlight_is_suspended());
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    sim_hal_shutdown();
+}
+
+static void t20_step2b_long_hold_wakes_and_boot_lights_bl(const char *rtc_file)
+{
+    /* 持续按住 ○ 1500 ms（> MP_WAKE_HOLD_MS）：早检直接放行但不抢跑写 I2C，外设就绪后 boot() 稳压点亮至 2 档。 */
     sim_hal_init();
     sim_hal_set_backlight_hw(true);
     CHECK(sim_hal_rtc_load(rtc_file) == 0);
@@ -2628,10 +2701,10 @@ static void t20_step2b_long_hold_prelights_bl_before_release(const char *rtc_fil
     sim_hal_set_ok_hold_ms(1500u);
 
     mp_app_early_wake_check();
-    /* 关键断言：尚未松手（GPIO8 仍为 0），也尚未跑 mp_app_boot()，背光已立刻亮起 */
+    /* 安全断言：早检期间尚未上电稳压，绝不能抢跑操作背光 I2C */
     CHECK_EQ_U(gpio_get_level(BOARD_KEY_OK_GPIO), 0);
-    CHECK(!sim_hal_backlight_is_suspended());
-    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK_EQ_U(sim_hal_backlight_set_calls(), 0u);
 
     mp_app_boot();
     CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
@@ -2797,15 +2870,23 @@ static void test_t20_hold_ok_1s_immediate_wake_and_prelight(void)
     }
     sim_hal_arm_trap(false);
     CHECK_EQ_U(trap, SIM_TRAP_NONE);
+    /* 被拦住留在浅锁屏后继续按住满 1 秒可直接解锁恢复阅读 */
+    mp_app_key(KEY_OK, KEY_EV_DOWN, now32());
+    sim_hal_advance_ms(MP_LOCK_UNLOCK_MS);
+    tick_now();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
     sim_hal_set_gpio(BOARD_KEY_OK_GPIO, 1);
+    sim_hal_advance_ms(20u);
+    tick_now();
     sim_hal_shutdown();
 
-    /* 3) 深睡唤醒：短按拒醒保持关灯 + 按满 1 秒立刻预亮背光 + 0 档不误亮 */
+    /* 3) 深睡唤醒：短按拒醒保持关灯 + 恰好达到 MP_WAKE_HOLD_MS 唤醒 + 长按立刻预亮背光 + 0 档不误亮 */
     const char *rtc_bl2 = "./t20_rtc_bl2.bin";
     const char *rtc_bl0 = "./t20_rtc_bl0.bin";
     CHECK(run_child_step(t20_step1_lock_deep_sleep_with_bl, rtc_bl2) == 0);
     CHECK(run_child_step(t20_step2a_short_hold_keeps_bl_off, rtc_bl2) == 0);
-    CHECK(run_child_step(t20_step2b_long_hold_prelights_bl_before_release, rtc_bl2) == 0);
+    CHECK(run_child_step(t20_step2c_exact_hold_wakes, rtc_bl2) == 0);
+    CHECK(run_child_step(t20_step2b_long_hold_wakes_and_boot_lights_bl, rtc_bl2) == 0);
     CHECK(run_child_step(t20_step3_zero_bl_deep_sleep, rtc_bl0) == 0);
     CHECK(run_child_step(t20_step4_zero_bl_wake_stays_off, rtc_bl0) == 0);
 }
@@ -2925,6 +3006,639 @@ static void test_t21_nav_long_press_and_bl_popup_lifecycle(void)
 }
 
 /* ------------------------------------------------------------------ *
+ * T25：休眠后再唤醒背光鲁棒性（浅锁屏双路径 + 深睡提示传递 + E2 红线）
+ * ------------------------------------------------------------------ */
+static void t25_step1_light_sleep_cycles(const char *unused)
+{
+    (void)unused;
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    mp_app_boot();
+
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+
+    /* 1) 开背光 2 档 -> 锁屏熄灭 -> 按住 OK 1 秒解锁恢复 2 档 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_settings.backlight_level, 2u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    CHECK(sim_hal_backlight_is_suspended());
+
+    hold_lock_ok(MP_LOCK_UNLOCK_MS + 50u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    /* 2) 关背光到 0 档 -> 锁屏 -> 解锁后长按 ▭ 打开浮窗升至 3 档并确认 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_PREV);
+    press_click(KEY_PREV);
+    press_ok_single();
+    CHECK_EQ_U(mp_settings.backlight_level, 0u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK(sim_hal_backlight_is_suspended());
+
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+    hold_lock_ok(MP_LOCK_UNLOCK_MS + 50u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_settings.backlight_level, 3u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 3u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    sim_hal_shutdown();
+}
+
+static void t25_step2_deep_wake_zero_bl_and_adjust(const char *rtc_file)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(1500u);
+
+    mp_app_early_wake_check();
+    mp_app_boot();
+
+    CHECK(sim_hal_backlight_hint_present());
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_settings.backlight_level, 2u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    sim_hal_shutdown();
+}
+
+static void t25_step3_e2_cold_boot_no_hint(const char *unused)
+{
+    (void)unused;
+    sim_hal_init();
+    sim_hal_set_backlight_hw(false);
+    mp_app_boot();
+
+    CHECK(!sim_hal_backlight_hint_present());
+    CHECK_EQ_U(mp_app_state.has_backlight, 0u);
+
+    sim_hal_shutdown();
+}
+
+/* 已知 E2S 开背光进深睡再唤醒时遭遇瞬态探测失败：绝不能降级成 E2，设置页与长按 ▭ 浮窗须继续可用。 */
+static void t25_step4_deep_wake_transient_probe_fail_keeps_ui(const char *rtc_file)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(1500u);
+    sim_hal_set_backlight_probe_fail_once(true);
+
+    mp_app_early_wake_check();
+    mp_app_boot();
+
+    CHECK(sim_hal_backlight_hint_present());
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+
+    /* 验证长按 ▭ 快捷背光浮窗仍可呼出并成功调亮背光恢复硬件输出。 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_NEXT);
+    press_ok_single();
+    CHECK_EQ_U(mp_settings.backlight_level, 3u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 3u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    /* 进入设置页确认“背光”菜单项依然存在。 */
+    mp_ui_state_t ui;
+    press_click(KEY_PREV);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    bool found_bl = false;
+    for (int i = 0; i < 10; i++) {
+        CHECK(mp_app_view(&ui));
+        for (uint8_t r = 0; r < ui.row_count && r < MP_UI_ROW_CAP; r++) {
+            if (ui.row[r].label != NULL && strcmp(ui.row[r].label, "背光") == 0) {
+                found_bl = true;
+            }
+        }
+        press_click(KEY_NEXT);
+    }
+    CHECK(found_bl);
+
+    sim_hal_shutdown();
+}
+
+/* 带着 3 档背光深睡再唤醒（紧接 t25_step4 保存后的 3 档状态）：早检不抢跑 I2C，boot() 稳压点亮到 3 档，随后浮窗调 2/1/0/3 档全部生效。 */
+static void t25_step5_deep_wake_with_bl_full_adjust(const char *rtc_file)
+{
+    sim_hal_init();
+    sim_hal_set_backlight_hw(true);
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(1500u);
+
+    mp_app_early_wake_check();
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK_EQ_U(sim_hal_backlight_set_calls(), 0u);
+
+    mp_app_boot();
+    CHECK(sim_hal_backlight_hint_present());
+    CHECK_EQ_U(mp_app_state.has_backlight, 1u);
+    CHECK_EQ_U(mp_settings.backlight_level, 3u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 3u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    /* 长按 ▭ 快捷浮窗调 2 -> 0 -> 1 -> 3 档均即时生效 */
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    press_click(KEY_PREV); /* 3 -> 2 */
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 2u);
+    press_click(KEY_PREV); /* 2 -> 1 */
+    press_click(KEY_PREV); /* 1 -> 0 */
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 0u);
+    CHECK(sim_hal_backlight_is_suspended());
+    press_click(KEY_NEXT); /* 0 -> 1 */
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 1u);
+    CHECK(!sim_hal_backlight_is_suspended());
+    press_click(KEY_NEXT); /* 1 -> 2 */
+    press_click(KEY_NEXT); /* 2 -> 3 */
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.bl_popup, 0u);
+    CHECK_EQ_U(mp_settings.backlight_level, 3u);
+    CHECK_EQ_U(sim_hal_backlight_hw_level(), 3u);
+    CHECK(!sim_hal_backlight_is_suspended());
+
+    sim_hal_shutdown();
+}
+
+static void test_t25_sleep_wake_backlight_resilience(void)
+{
+    const char *rtc_bl0 = "./t25_rtc_bl0.bin";
+    const char *rtc_bl2 = "./t25_rtc_bl2.bin";
+    CHECK(run_child_step(t25_step1_light_sleep_cycles, NULL) == 0);
+    CHECK(run_child_step(t20_step3_zero_bl_deep_sleep, rtc_bl0) == 0);
+    CHECK(run_child_step(t25_step2_deep_wake_zero_bl_and_adjust, rtc_bl0) == 0);
+    CHECK(run_child_step(t25_step3_e2_cold_boot_no_hint, NULL) == 0);
+    CHECK(run_child_step(t20_step1_lock_deep_sleep_with_bl, rtc_bl2) == 0);
+    CHECK(run_child_step(t25_step4_deep_wake_transient_probe_fail_keeps_ui, rtc_bl2) == 0);
+    CHECK(run_child_step(t25_step5_deep_wake_with_bl_full_adjust, rtc_bl2) == 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * T26：阅读时间统计（防过期快照下溢 / 隔离墙钟 / 单页上限 / 设置页展示与重置）
+ * ------------------------------------------------------------------ */
+static void test_t26_read_stats_accuracy_and_reset(void)
+{
+    sim_hal_init();
+    mp_app_boot();
+
+    /* 上传一本足够多页的中文测试书以便多次翻页与字数统计验证。 */
+    sim_hal_ble_connect(true, 247);
+    char book[3072];
+    size_t len = 0;
+    for (int i = 0; i < 64 && len + 48 < sizeof(book); i++) {
+        int n = snprintf(book + len, sizeof(book) - len,
+                         "Reading stats page %02d line with enough text.\n", i);
+        if (n <= 0) {
+            break;
+        }
+        len += (size_t)n;
+    }
+    uint16_t slot = ble_upload_book("T26 Book", (const uint8_t *)book,
+                                    (uint32_t)len, MP_ENC_ASCII);
+    CHECK(slot != MP_SLOT_INVALID);
+
+    /* 开启长时间停留模拟时，用蓝牙已连接态阻断自动锁屏以检验同页上限保护。 */
+    press_click(KEY_NEXT); /* CLOCK -> SELECT */
+    press_ok_single();     /* SELECT -> READ */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ);
+
+    /* 1) 正常阅读 25 秒后用 ○ 键翻页，并故意注入过期时间戳 tick(now-50)，
+     *    绝对不能触发 uint32_t 下溢暴增（旧固件此处一次即暴增 ~429 万秒）。 */
+    uint32_t s0 = mp_stats.read_secs;
+    advance_ticks(25000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs - s0, 25u);
+
+    uint32_t chars0 = mp_stats.read_chars;
+    press_ok_single(); /* 经 350 ms 多击门推进 s_read_ts_ms，同时完成翻页 */
+    CHECK(mp_stats.read_chars > chars0);
+    mp_app_tick(now32() - 50u); /* 模拟旧快照回传：diff < 0，必须忽略且不回拨 */
+    CHECK(mp_stats.read_secs >= s0 + 25u);
+    CHECK(mp_stats.read_secs < s0 + 30u);
+
+    /* 2) 大幅前后调整系统墙钟（2035 年 -> 2021 年），阅读统计增量应完全免疫。 */
+    uint32_t s_before_clk = mp_stats.read_secs;
+    uint8_t time_2035[9] = {
+        0x7Au, 0xA8u, 0x00u, 0x00u, 0x07u, 0xF3u, 6u, 15u, 6u,
+    };
+    ble_send(MP_OP_SET_TIME, time_2035, 9);
+    advance_ticks(10000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs - s_before_clk, 10u);
+
+    uint8_t time_2021[9] = {
+        0x60u, 0x00u, 0x00u, 0x00u, 0x07u, 0xE5u, 1u, 14u, 4u,
+    };
+    ble_send(MP_OP_SET_TIME, time_2021, 9);
+    advance_ticks(10000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs - s_before_clk, 20u);
+
+    /* 3) 同页持续停留 3 分钟（180 秒；前面已累计 20 秒），既足够验证跨过 120s 上限，
+     *    又保持总时长远小于 10 分钟空闲关蓝牙窗口，避免触发锁屏深睡。 */
+    advance_ticks(180000u, 5000u);
+    CHECK_EQ_U(mp_stats.read_secs - s_before_clk, MP_READ_PAGE_MAX_S);
+
+    uint32_t s_after_cap = mp_stats.read_secs;
+    press_click(KEY_NEXT);
+    advance_ticks(30000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs - s_after_cap, 30u);
+
+    /* 4) 展开快捷背光浮窗停留 40 秒，遮挡期间不计入阅读时长；取消关闭后恢复计时。 */
+    uint32_t s_before_popup = mp_stats.read_secs;
+    press_long(KEY_FUNC);
+    CHECK_EQ_U(mp_app_state.bl_popup, 1u);
+    CHECK(mp_stats.read_secs - s_before_popup <= 1u);
+    uint32_t s_popup_frozen = mp_stats.read_secs;
+    advance_ticks(40000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs, s_popup_frozen);
+    press_click(KEY_MENU); /* 取消关闭浮窗 */
+    CHECK_EQ_U(mp_app_state.bl_popup, 0u);
+    advance_ticks(15000u, 1000u);
+    CHECK_EQ_U(mp_stats.read_secs - s_popup_frozen, 15u);
+
+    /* 5) 返回时钟进入设置页第 6 项“阅读统计”，校验展示数据、短按保护、长按重置及落盘。 */
+    press_long(KEY_MENU); /* READ -> CLOCK */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_CLOCK);
+    sim_hal_ble_connect(false, 247);
+    press_click(KEY_PREV); /* CLOCK -> SETTINGS */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+
+    for (int i = 0; i < 6; i++) {
+        press_click(KEY_NEXT);
+    }
+    CHECK_EQ_U(mp_app_state.set_sel, 6u);
+    press_ok_single(); /* 进入 MP_SCREEN_READ_STATS */
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ_STATS);
+
+    mp_ui_state_t ui;
+    CHECK(mp_app_view(&ui));
+    CHECK(strcmp(ui.left.text, "阅读统计") == 0);
+    CHECK_EQ_U(ui.read_mins, mp_stats.read_secs / 60u);
+    CHECK_EQ_U(ui.read_chars, mp_stats.read_chars);
+    CHECK(ui.read_mins >= 3u);
+    CHECK(ui.read_chars > 0u);
+    CHECK_EQ_U(sim_hal_display_padding_violations(), 0u);
+
+    /* 底部必须包含长按 ○ 重置 与 × 返回两组提示。 */
+    mp_hint_set_t hints;
+    CHECK_EQ_U(mp_hints_for(MP_SCREEN_READ_STATS, &hints), 2u);
+    CHECK_EQ_U(hints.item[0].key[0], MP_HINT_OK);
+    CHECK(strcmp(hints.item[0].pre, "长按") == 0);
+    CHECK(strcmp(hints.item[0].post, "重置") == 0);
+    CHECK_EQ_U(hints.item[1].key[0], MP_HINT_MENU);
+    CHECK(strcmp(hints.item[1].post, "返回") == 0);
+
+    /* 短按 ○ 不得重置、也不得退出。 */
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ_STATS);
+    CHECK(mp_stats.read_secs > 0u);
+    CHECK(mp_stats.read_chars > 0u);
+
+    /* 长按 ○ 触发重置：归零并落盘保存 stats.bin，停留当前页展示 0，绝不锁屏。 */
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_READ_STATS);
+    CHECK_EQ_U(mp_stats.read_secs, 0u);
+    CHECK_EQ_U(mp_stats.read_chars, 0u);
+    CHECK(mp_app_view(&ui));
+    CHECK_EQ_U(ui.read_mins, 0u);
+    CHECK_EQ_U(ui.read_chars, 0u);
+
+    mp_stats.read_secs = 999u;
+    mp_stats.read_chars = 888u;
+    CHECK_EQ_U(mp_stats_load(), 0);
+    CHECK_EQ_U(mp_stats.read_secs, 0u);
+    CHECK_EQ_U(mp_stats.read_chars, 0u);
+
+    /* 短按 × 返回设置页，光标仍停在第 6 项。 */
+    press_click(KEY_MENU);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    CHECK_EQ_U(mp_app_state.set_sel, 6u);
+
+    sim_hal_shutdown();
+}
+
+/* ------------------------------------------------------------------ *
+ * T27：时钟同步契约（杜绝 settimeofday 跳偏与深睡双重同步）+ 无晶振回退保护
+ * ------------------------------------------------------------------ */
+static void t27_step_enter_sleep_with_xtal_flag(const char *rtc_file,
+                                                bool no_xtal32k)
+{
+    sim_hal_init();
+    mp_app_boot();
+    mp_app_set_no_xtal32k(no_xtal32k);
+    CHECK(mp_app_known_no_xtal32k() == no_xtal32k);
+    mp_settings.ble_enabled = 0;
+    mp_ble_stop();
+
+    press_long(KEY_OK);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOCK);
+
+    sim_hal_clock_counters_reset();
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(MP_LOCK_SLEEP_GRACE_MS + 2000u, 500u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    /* esp_deep_sleep_start() 自身会精确调 1 次同步，应用层此前不得提前手动同步。 */
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+    CHECK(sim_hal_rtc_save(rtc_file) == 0);
+    sim_hal_shutdown();
+}
+
+static void t27_step_no_xtal_sleep(const char *rtc_file)
+{
+    t27_step_enter_sleep_with_xtal_flag(rtc_file, true);
+}
+
+static void t27_step_has_xtal_sleep(const char *rtc_file)
+{
+    t27_step_enter_sleep_with_xtal_flag(rtc_file, false);
+}
+
+static void t27_step_miswake_expect_rc_fast(const char *rtc_file,
+                                            bool expect_rc_fast)
+{
+    sim_hal_init();
+    CHECK(sim_hal_rtc_load(rtc_file) == 0);
+    CHECK(mp_app_known_no_xtal32k() == expect_rc_fast);
+    sim_hal_set_wakeup(1u << ESP_SLEEP_WAKEUP_EXT1, 1ULL << BOARD_KEY_OK_GPIO);
+    sim_hal_set_ok_hold_ms(160u);
+    sim_hal_clock_counters_reset();
+
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        mp_app_early_wake_check();
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+    CHECK_EQ_U(sim_hal_rc_fast_ensure_calls(), expect_rc_fast ? 1u : 0u);
+    sim_hal_shutdown();
+}
+
+static void t27_step_miswake_no_xtal(const char *rtc_file)
+{
+    t27_step_miswake_expect_rc_fast(rtc_file, true);
+}
+
+static void t27_step_miswake_has_xtal(const char *rtc_file)
+{
+    t27_step_miswake_expect_rc_fast(rtc_file, false);
+}
+
+static void test_t27_clock_sync_contract_and_no_xtal_fallback(void)
+{
+    /* 场景 A：冷启动、BLE 0xDD 对时、手动 5 步设时均先对齐 RTC 偏移再写时间，且绝不调用同步造成跳偏。 */
+    sim_hal_init();
+    mp_app_boot();
+    CHECK(sim_hal_set_time_from_rtc_calls() >= 1u);
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+
+    sim_hal_clock_counters_reset();
+    /* 2025-07-08 12:34:00 UTC = 1751978040 */
+    const uint32_t ble_ux = 1751978040u;
+    mp_time_t t = {
+        .unix = ble_ux,
+        .year = 2025,
+        .month = 7,
+        .day = 8,
+        .week = 2,
+        .hour = 12,
+        .min = 34,
+        .sec = 0,
+    };
+    sim_hal_ble_inject_time(&t);
+    advance_ticks(100u, 100u);
+    CHECK_EQ_U(sim_hal_set_time_from_rtc_calls(), 1u);
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+    CHECK(sim_hal_rtc_unix_ms() >= (uint64_t)ble_ux * 1000ULL &&
+          sim_hal_rtc_unix_ms() <= (uint64_t)ble_ux * 1000ULL + 500ULL);
+    CHECK_EQ_U(mp_app_state.hour, 12u);
+    CHECK_EQ_U(mp_app_state.min, 34u);
+
+    /* 手动设时走完整 5 步，再次触发 apply_time */
+    sim_hal_clock_counters_reset();
+    press_click(KEY_PREV); /* CLOCK -> SETTINGS */
+    for (int i = 0; i < 5; i++) {
+        press_click(KEY_NEXT); /* 5 = 时间设置 */
+    }
+    press_ok_single();
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_TIME_SET);
+    for (int step = 0; step < 5; step++) {
+        press_click(KEY_NEXT);
+        press_ok_single();
+    }
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_TIME_DONE);
+    CHECK_EQ_U(sim_hal_set_time_from_rtc_calls(), 1u);
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+
+    /* 场景 B：低电 < 3% 自动进深睡时也不提前调用 esp_sync_timekeeping_timers()。 */
+    advance_ticks(2000u, 200u);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_SETTINGS);
+    sim_hal_set_battery(2u, 3505u, true, false);
+    sim_hal_clock_counters_reset();
+    int trap = setjmp(*sim_hal_trap_buf());
+    if (trap == 0) {
+        sim_hal_arm_trap(true);
+        advance_ticks(2000u, 500u);
+    }
+    sim_hal_arm_trap(false);
+    CHECK_EQ_U(trap, SIM_TRAP_DEEP_SLEEP);
+    CHECK_EQ_U(mp_app_state.screen, MP_SCREEN_LOW_BATT);
+    CHECK_EQ_U(sim_hal_time_sync_calls(), 0u);
+    sim_hal_shutdown();
+
+    /* 场景 C：无外部 32k 晶振板卡锁屏深睡后短按误触重睡 -> 必须恢复 RC_FAST_D256 且不重复同步。 */
+    const char *rtc_no_xtal = "./t27_no_xtal.bin";
+    CHECK(run_child_step(t27_step_no_xtal_sleep, rtc_no_xtal) == 0);
+    CHECK(run_child_step(t27_step_miswake_no_xtal, rtc_no_xtal) == 0);
+
+    /* 场景 D：有外部 32k 晶振板卡锁屏深睡后短按误触重睡 -> 不切换 RC_FAST_D256 且不重复同步。 */
+    const char *rtc_has_xtal = "./t27_has_xtal.bin";
+    CHECK(run_child_step(t27_step_has_xtal_sleep, rtc_has_xtal) == 0);
+    CHECK(run_child_step(t27_step_miswake_has_xtal, rtc_has_xtal) == 0);
+}
+
+/* 构造最小合法历史 Bad Apple ("BAPL") 帧Blob 写入 0x530000（跨过 0x540000 模拟帧载荷）。 */
+static uint32_t write_fake_bapl_stage(uint8_t *fl, uint32_t count, uint32_t last_off)
+{
+    uint8_t *st = fl + MP_OTA_STAGE_HDR_ADDR;
+    memset(st, 0x00, 16u + count * 8u);
+    memcpy(st, "BAPL", 4u);
+    st[4] = 1u;
+    st[5] = 0u;
+    st[6] = 6u; st[7] = 0u;             /* fps = 6 */
+    st[8] = 250u; st[9] = 0u;           /* width = 250 */
+    st[10] = 122u; st[11] = 0u;         /* height = 122 */
+    st[12] = (uint8_t)(count & 0xFFu);
+    st[13] = (uint8_t)((count >> 8) & 0xFFu);
+    st[14] = (uint8_t)((count >> 16) & 0xFFu);
+    st[15] = (uint8_t)((count >> 24) & 0xFFu);
+    uint8_t *last_ent = st + 16u + (count - 1u) * 8u;
+    last_ent[0] = (uint8_t)(last_off & 0xFFu);
+    last_ent[1] = (uint8_t)((last_off >> 8) & 0xFFu);
+    last_ent[2] = (uint8_t)((last_off >> 16) & 0xFFu);
+    last_ent[3] = (uint8_t)((last_off >> 24) & 0xFFu);
+    uint32_t payload_start = 16u + count * 8u;
+    memset(st + payload_start, 0xA5, last_off + 256u);
+    uint32_t end_addr = MP_OTA_STAGE_HDR_ADDR + payload_start + last_off + 2048u;
+    return (end_addr + 0xFFFu) & ~0xFFFu;
+}
+
+static size_t find_project_end_in_0x50(const sim_ble_pkt_t *info)
+{
+    CHECK(info->len >= 12u + 32u);
+    size_t pos = 10u + 32u;
+    uint8_t vlen = info->data[pos++];
+    pos += vlen;
+    CHECK(pos < info->len);
+    uint8_t plen = info->data[pos++];
+    pos += plen;
+    CHECK(pos <= info->len);
+    return pos;
+}
+
+static void test_t28_ota_stage_diag_expand_and_bapl_reclaim(void)
+{
+    /* 1) 物理 8 MiB 但原厂 Bootloader 头配置为 4 MiB：必须自动同步扩容并在 0x50/0x51..0x53 成功。 */
+    sim_hal_init();
+    setup_dual_slot_flash(1u, 43u, 44u);
+    sim_hal_set_battery(80, 4000, true, false);
+    sim_hal_set_flash_sizes(0x400000u, 0x800000u);
+    mp_app_boot();
+    sim_hal_ble_connect(true, 247);
+
+    sim_hal_ble_clear_tx();
+    ble_send(MP_OP_OTA_INFO, NULL, 0);
+    CHECK_EQ_U(sim_hal_ble_tx_count(), 1u);
+    const sim_ble_pkt_t *info = sim_hal_ble_tx_at(0);
+    CHECK_EQ_U(info->data[1], MP_ST_OK);
+    CHECK((info->data[8] & (1u << 1)) != 0); /* stage_ok = 1 */
+    size_t dpos = find_project_end_in_0x50(info);
+    CHECK_EQ_U(info->len, dpos + 6u);
+    CHECK_EQ_U(info->data[dpos + 0], MP_OTA_REASON_OK);
+    CHECK_EQ_U(info->data[dpos + 1], 8u);
+    CHECK_EQ_U(esp_flash_default_chip->size, 0x800000u);
+    sim_hal_shutdown();
+
+    /* 2) 物理仅 4 MiB：必须拒绝原地 OTA 并上报 MP_OTA_REASON_FLASH_TOO_SMALL (3) / flashMb=4。 */
+    sim_hal_init();
+    setup_dual_slot_flash(1u, 43u, 44u);
+    sim_hal_set_battery(80, 4000, true, false);
+    sim_hal_set_flash_sizes(0x400000u, 0x400000u);
+    mp_app_boot();
+    sim_hal_ble_connect(true, 247);
+
+    sim_hal_ble_clear_tx();
+    ble_send(MP_OP_OTA_INFO, NULL, 0);
+    CHECK_EQ_U(sim_hal_ble_tx_count(), 1u);
+    info = sim_hal_ble_tx_at(0);
+    CHECK((info->data[8] & (1u << 1)) == 0);
+    dpos = find_project_end_in_0x50(info);
+    CHECK_EQ_U(info->len, dpos + 6u);
+    CHECK_EQ_U(info->data[dpos + 0], MP_OTA_REASON_FLASH_TOO_SMALL);
+    CHECK_EQ_U(info->data[dpos + 1], 4u);
+    uint8_t dummy_sha[32] = {0};
+    CHECK_EQ_U(mp_ota_begin(MP_OTA_MIN_IMAGE_SIZE, dummy_sha, 80, true, false), MP_ST_FAIL);
+    sim_hal_shutdown();
+
+    /* 3) 0x530000 存在合法历史 Bad Apple "BAPL" 数据（跨越 0x540000），尾部空白 -> 可回收并完成全链路 OTA。 */
+    sim_hal_init();
+    setup_dual_slot_flash(1u, 43u, 44u);
+    sim_hal_set_battery(80, 4000, true, false);
+    mp_app_boot();
+    sim_hal_ble_connect(true, 247);
+
+    uint8_t *fl = sim_hal_flash_raw();
+    uint32_t bapl_end = write_fake_bapl_stage(fl, 100u, 70000u);
+    CHECK(bapl_end > MP_OTA_STAGE_DATA_ADDR);
+
+    /* 在合法 BAPL 尾部之后但本次镜像写入区内放 1 字节未知非 0xFF 脏数据 -> begin 必须拦截。 */
+    fl[bapl_end + 4u] = 0x5Au;
+    size_t img_len = 96 * 1024u;
+    uint8_t *img = (uint8_t *)malloc(128 * 1024u);
+    CHECK(img != NULL);
+    img_len = sim_build_esp_image(img, 128 * 1024u, CONFIG_IDF_FIRMWARE_CHIP_ID,
+                                  "miaopaper_e2_e2s", "1.3.1", img_len, true);
+    uint8_t sha[32];
+    sim_sha256(img, img_len, sha);
+    CHECK_EQ_U(mp_ota_begin((uint32_t)img_len, sha, 80, true, false), MP_ST_OTA_STAGE_DIRTY);
+
+    /* 清除尾部后方脏数据，保留合法 BAPL -> 0x50 放行且 0x51..0x53 成功升级。 */
+    memset(fl + bapl_end, 0xFF, 0x1000u);
+    sim_hal_ble_clear_tx();
+    ble_send(MP_OP_OTA_INFO, NULL, 0);
+    info = sim_hal_ble_tx_at(0);
+    CHECK((info->data[8] & (1u << 1)) != 0);
+    dpos = find_project_end_in_0x50(info);
+    CHECK_EQ_U(info->data[dpos + 0], MP_OTA_REASON_OK);
+
+    CHECK_EQ_U(mp_ota_begin((uint32_t)img_len, sha, 80, true, false), MP_ST_OK);
+    uint32_t written = 0;
+    CHECK_EQ_U(mp_ota_write(0u, img, (uint32_t)img_len, &written), MP_ST_OK);
+    CHECK_EQ_U(written, (uint32_t)img_len);
+    CHECK_EQ_U(mp_ota_verify_staged(80, true, false), MP_ST_OK);
+    mp_ota_abort();
+    free(img);
+
+    /* 4) 0x530000 存在无法识别的未知非 0xFF 数据 -> 上报 REASON_STAGE_NON_BLANK 与前 4 B 指纹。 */
+    memset(fl + MP_OTA_STAGE_HDR_ADDR, 0xFF, 0x40000u);
+    fl[MP_OTA_STAGE_HDR_ADDR + 0] = 0xDEu;
+    fl[MP_OTA_STAGE_HDR_ADDR + 1] = 0xADu;
+    fl[MP_OTA_STAGE_HDR_ADDR + 2] = 0xBEu;
+    fl[MP_OTA_STAGE_HDR_ADDR + 3] = 0xEFu;
+    sim_hal_ble_clear_tx();
+    ble_send(MP_OP_OTA_INFO, NULL, 0);
+    info = sim_hal_ble_tx_at(0);
+    CHECK((info->data[8] & (1u << 1)) == 0);
+    dpos = find_project_end_in_0x50(info);
+    CHECK_EQ_U(info->len, dpos + 6u);
+    CHECK_EQ_U(info->data[dpos + 0], MP_OTA_REASON_STAGE_NON_BLANK);
+    CHECK_EQ_U(info->data[dpos + 1], 8u);
+    CHECK_EQ_U(info->data[dpos + 2], 0xDEu);
+    CHECK_EQ_U(info->data[dpos + 3], 0xADu);
+    CHECK_EQ_U(info->data[dpos + 4], 0xBEu);
+    CHECK_EQ_U(info->data[dpos + 5], 0xEFu);
+    CHECK_EQ_U(mp_ota_begin(MP_OTA_MIN_IMAGE_SIZE, sha, 80, true, false), MP_ST_OTA_STAGE_DIRTY);
+    sim_hal_shutdown();
+}
+
+/* ------------------------------------------------------------------ *
  * 测试运行器（每项在独立 fork 子进程与独立临时目录中执行）
  * ------------------------------------------------------------------ */
 typedef struct {
@@ -2958,6 +3672,10 @@ static const fw_test_t k_tests[] = {
     { "T19",  "阅读方向（横屏/竖屏）设置与顺时针 90 度旋转排版/分页/持久化", test_t19_read_direction_portrait_and_rotation },
     { "T20",  "浅锁屏/深睡按住 ○ 1 秒即刻唤醒预亮背光与竞态/边界防御", test_t20_hold_ok_1s_immediate_wake_and_prelight },
     { "T21",  "禁止方向键长按误回主页 / 背光浮窗闭环 / 深睡蓝牙卸载",     test_t21_nav_long_press_and_bl_popup_lifecycle },
+    { "T25",  "休眠后再唤醒背光鲁棒性（浅锁屏双路径/深睡提示/E2红线）",   test_t25_sleep_wake_backlight_resilience },
+    { "T26",  "阅读时间统计（防下溢暴增/单页上限/遮挡暂停/设置展示重置）", test_t26_read_stats_accuracy_and_reset },
+    { "T27",  "时钟同步契约（防跳偏/防深睡双重同步）与无晶振稳压回退保护", test_t27_clock_sync_contract_and_no_xtal_fallback },
+    { "T28",  "OTA 物理容量同步扩容 / Bad Apple BAPL 回收 / 0x50 诊断透传", test_t28_ota_stage_diag_expand_and_bapl_reclaim },
 };
 
 int main(int argc, char **argv)

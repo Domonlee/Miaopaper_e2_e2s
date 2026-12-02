@@ -190,6 +190,10 @@ uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out)
         set_item(out, &n, 1, ok, NULL, "确定");
         set_item(out, &n, 1, menu, NULL, "取消");
         break;
+    case MP_SCREEN_READ_STATS:
+        set_item(out, &n, 1, ok, "长按", "重置");
+        set_item(out, &n, 1, menu, NULL, "返回");
+        break;
     case MP_SCREEN_RESTORE:
         set_item(out, &n, 1, ok, "长按", "恢复");
         set_item(out, &n, 1, menu, NULL, "取消");

@@ -355,6 +355,17 @@ void mp_ui_low_batt(uint8_t *fb)
     mp_ui_text_center(fb, 80, "请充电");
 }
 
+void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st)
+{
+    if (!fb || !st) {
+        return;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%um / %u", (unsigned)st->read_mins,
+             (unsigned)st->read_chars);
+    mp_ui_text_center(fb, 54, buf);
+}
+
 /* ------------------------------------------------------------------ *
  * Entry point
  * ------------------------------------------------------------------ */
@@ -397,6 +408,9 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
         break;
     case MP_SCREEN_BACKLIGHT:
         mp_ui_backlight(fb, st);
+        break;
+    case MP_SCREEN_READ_STATS:
+        mp_ui_read_stats(fb, st);
         break;
     case MP_SCREEN_EMPTY:
     case MP_SCREEN_TOC_EMPTY:

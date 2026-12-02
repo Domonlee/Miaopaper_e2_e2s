@@ -31,6 +31,7 @@
 #include "esp_efuse_table.h"
 #include "esp_err.h"
 #include "esp_flash.h"
+#include "esp_flash_chips/spi_flash_chip_driver.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_newlib.h"
@@ -51,6 +52,7 @@
 #include "input.h"
 #include "mp_backlight.h"
 #include "mp_ble.h"
+#include "mp_clock_hw.h"
 #include "power.h"
 #include "psa/crypto.h"
 #include "rc_common.h"
@@ -266,6 +268,9 @@ static bool s_verbose;
 /* 时钟与 RTC */
 static uint64_t s_now_ms;
 static uint64_t s_rtc_unix_ms;
+static uint32_t s_time_sync_calls;
+static uint32_t s_set_time_from_rtc_calls;
+static uint32_t s_rc_fast_ensure_calls;
 
 /* 系统退出捕获 */
 static jmp_buf s_trap_buf;
@@ -287,8 +292,10 @@ static void (*s_charge_wake_cb)(void);
 
 /* 背光 */
 static bool s_bl_supported;
+static bool s_bl_probe_fail_once;
 static uint8_t s_bl_level;
 static bool s_bl_suspended;
+static bool s_bl_hint_present;
 static uint32_t s_bl_set_calls;
 static uint32_t s_bl_suspend_calls;
 
@@ -326,7 +333,41 @@ static size_t s_ble_tx_n;
 
 /* Flash / 分区 / 安全配置 */
 static uint8_t *s_flash;
-static esp_flash_t s_flash_chip = { .size = SIM_FLASH_SIZE };
+static esp_err_t sim_drv_erase_sector(esp_flash_t *chip, uint32_t sector_addr);
+static esp_err_t sim_drv_erase_block(esp_flash_t *chip, uint32_t block_addr);
+static esp_err_t sim_drv_set_wp(esp_flash_t *chip, bool wp);
+static esp_err_t sim_drv_read(esp_flash_t *chip, void *buf, uint32_t addr, uint32_t len);
+static esp_err_t sim_drv_write(esp_flash_t *chip, const void *buf, uint32_t addr, uint32_t len);
+static esp_err_t sim_drv_wait_idle(esp_flash_t *chip, uint32_t timeout_us);
+
+static const flash_chip_op_timeout_t s_sim_flash_timeouts = {
+    .idle_timeout = 200000,
+    .chip_erase_timeout = 40000000,
+    .block_erase_timeout = 2000000,
+    .sector_erase_timeout = 400000,
+    .page_program_timeout = 5000,
+};
+
+static const spi_flash_chip_t s_sim_flash_drv = {
+    .name = "sim_generic",
+    .timeout = &s_sim_flash_timeouts,
+    .erase_sector = sim_drv_erase_sector,
+    .erase_block = sim_drv_erase_block,
+    .sector_size = SIM_FLASH_SECTOR,
+    .block_erase_size = 0x10000u,
+    .set_chip_write_protect = sim_drv_set_wp,
+    .read = sim_drv_read,
+    .write = sim_drv_write,
+    .wait_idle = sim_drv_wait_idle,
+};
+
+static esp_flash_t s_flash_chip = {
+    .chip_drv = &s_sim_flash_drv,
+    .os_func = NULL,
+    .os_func_data = NULL,
+    .size = SIM_FLASH_SIZE,
+};
+static uint32_t s_flash_phys_size = SIM_FLASH_SIZE;
 esp_flash_t *esp_flash_default_chip = &s_flash_chip;
 esp_rom_spiflash_chip_t g_rom_flashchip;
 timg_dev_t TIMERG0 = { .id = 0 };
@@ -448,6 +489,9 @@ void sim_hal_init(void)
 
     s_now_ms = 1000u;
     s_rtc_unix_ms = 1767225600ULL * 1000ULL;
+    s_time_sync_calls = 0;
+    s_set_time_from_rtc_calls = 0;
+    s_rc_fast_ensure_calls = 0;
     s_trap_armed = false;
     s_last_trap = SIM_TRAP_NONE;
 
@@ -470,8 +514,10 @@ void sim_hal_init(void)
     s_charge_wake_cb = NULL;
 
     s_bl_supported = true;
+    s_bl_probe_fail_once = false;
     s_bl_level = 0;
     s_bl_suspended = false;
+    s_bl_hint_present = false;
     s_bl_set_calls = 0;
     s_bl_suspend_calls = 0;
 
@@ -510,7 +556,11 @@ void sim_hal_init(void)
         abort();
     }
     memset(s_flash, 0xFF, SIM_FLASH_SIZE);
+    s_flash_chip.chip_drv = &s_sim_flash_drv;
+    s_flash_chip.os_func = NULL;
+    s_flash_chip.os_func_data = NULL;
     s_flash_chip.size = SIM_FLASH_SIZE;
+    s_flash_phys_size = SIM_FLASH_SIZE;
     memset(&g_rom_flashchip, 0, sizeof(g_rom_flashchip));
     g_rom_flashchip.device_id = 0x1740EFu;
     g_rom_flashchip.chip_size = 0x400000u; /* 故意设为 4 MiB，验证 mp_ota 自动扩容 */
@@ -614,8 +664,51 @@ int sim_hal_settimeofday(const struct timeval *tv, const void *tz)
     return 0;
 }
 
+void esp_set_time_from_rtc(void)
+{
+    s_set_time_from_rtc_calls++;
+}
+
 void esp_sync_timekeeping_timers(void)
 {
+    s_time_sync_calls++;
+}
+
+void mp_clock_hw_kick_xtal32k(void)
+{
+}
+
+bool mp_clock_hw_finalize_slow_clk(bool skip_xtal_probe)
+{
+    (void)skip_xtal_probe;
+    return true;
+}
+
+void mp_clock_hw_ensure_rc_fast_for_sleep(void)
+{
+    s_rc_fast_ensure_calls++;
+}
+
+void sim_hal_clock_counters_reset(void)
+{
+    s_time_sync_calls = 0;
+    s_set_time_from_rtc_calls = 0;
+    s_rc_fast_ensure_calls = 0;
+}
+
+uint32_t sim_hal_time_sync_calls(void)
+{
+    return s_time_sync_calls;
+}
+
+uint32_t sim_hal_set_time_from_rtc_calls(void)
+{
+    return s_set_time_from_rtc_calls;
+}
+
+uint32_t sim_hal_rc_fast_ensure_calls(void)
+{
+    return s_rc_fast_ensure_calls;
 }
 
 int sim_hal_rtc_save(const char *path)
@@ -1047,6 +1140,11 @@ void sim_hal_set_backlight_hw(bool supported)
     s_bl_supported = supported;
 }
 
+void sim_hal_set_backlight_probe_fail_once(bool fail)
+{
+    s_bl_probe_fail_once = fail;
+}
+
 bool sim_hal_backlight_is_suspended(void)
 {
     return s_bl_suspended;
@@ -1067,22 +1165,38 @@ uint32_t sim_hal_backlight_suspend_calls(void)
     return s_bl_suspend_calls;
 }
 
+bool sim_hal_backlight_hint_present(void)
+{
+    return s_bl_hint_present;
+}
+
+void mp_backlight_hint_present(bool present)
+{
+    s_bl_hint_present = present;
+}
+
+void mp_backlight_pins_float(void)
+{
+}
+
 int mp_backlight_init(uint8_t level)
 {
+    if (s_bl_probe_fail_once) {
+        /* 已知 E2S 跨深睡遇到瞬态探测失败：保留 s_supported=true（不降级为 E2），但本次不点亮；
+         * 无背光 hint 的冷启动瞬态失败（模拟 E2）仍维持不可用态。 */
+        s_bl_level = 0;
+        s_bl_suspended = true;
+        if (!s_bl_hint_present) {
+            s_bl_supported = false;
+        }
+        return -1;
+    }
     if (!s_bl_supported) {
         return -1;
     }
     s_bl_level = (level > MP_BL_LEVEL_MAX) ? MP_BL_LEVEL_MAX : level;
     s_bl_suspended = (s_bl_level == 0);
     return 0;
-}
-
-int mp_backlight_prelight(uint8_t level)
-{
-    if (level == 0u) {
-        return 0;
-    }
-    return mp_backlight_init(level);
 }
 
 bool mp_backlight_supported(void)
@@ -1095,6 +1209,7 @@ int mp_backlight_set(uint8_t level)
     if (!s_bl_supported) {
         return -1;
     }
+    s_bl_probe_fail_once = false;
     s_bl_level = (level > MP_BL_LEVEL_MAX) ? MP_BL_LEVEL_MAX : level;
     s_bl_suspended = (s_bl_level == 0);
     s_bl_set_calls++;
@@ -1575,20 +1690,54 @@ uint32_t bootloader_common_ota_select_crc(const esp_ota_select_entry_t *s)
     return ~rc_crc32_update(0u, &s->ota_seq, 4u);
 }
 
+static uint32_t flash_accessible_size(const esp_flash_t *chip)
+{
+    uint32_t sz = chip ? chip->size : s_flash_chip.size;
+    if (sz == 0u || sz > s_flash_phys_size) {
+        sz = s_flash_phys_size;
+    }
+    if (sz > SIM_FLASH_SIZE) {
+        sz = SIM_FLASH_SIZE;
+    }
+    return sz;
+}
+
+void sim_hal_set_flash_sizes(uint32_t cfg_size, uint32_t phys_size)
+{
+    if (phys_size > SIM_FLASH_SIZE) {
+        phys_size = SIM_FLASH_SIZE;
+    }
+    s_flash_phys_size = phys_size;
+    s_flash_chip.size = cfg_size;
+    if (g_rom_flashchip.chip_size > cfg_size || cfg_size > 0u) {
+        g_rom_flashchip.chip_size = cfg_size;
+    }
+}
+
 esp_err_t esp_flash_get_size(esp_flash_t *chip, uint32_t *out_size)
 {
-    (void)chip;
     if (!out_size) {
         return ESP_ERR_INVALID_ARG;
     }
-    *out_size = SIM_FLASH_SIZE;
+    const esp_flash_t *c = chip ? chip : esp_flash_default_chip;
+    *out_size = c ? c->size : s_flash_phys_size;
+    return ESP_OK;
+}
+
+esp_err_t esp_flash_get_physical_size(esp_flash_t *chip, uint32_t *flash_size)
+{
+    (void)chip;
+    if (!flash_size) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *flash_size = s_flash_phys_size;
     return ESP_OK;
 }
 
 esp_err_t esp_flash_read(esp_flash_t *chip, void *buffer, uint32_t address, uint32_t length)
 {
-    (void)chip;
-    if (!s_flash || !buffer || (uint64_t)address + length > SIM_FLASH_SIZE) {
+    uint32_t limit = flash_accessible_size(chip);
+    if (!s_flash || !buffer || (uint64_t)address + length > limit) {
         return ESP_ERR_INVALID_ARG;
     }
     memcpy(buffer, s_flash + address, length);
@@ -1597,9 +1746,9 @@ esp_err_t esp_flash_read(esp_flash_t *chip, void *buffer, uint32_t address, uint
 
 esp_err_t esp_flash_erase_region(esp_flash_t *chip, uint32_t start, uint32_t len)
 {
-    (void)chip;
+    uint32_t limit = flash_accessible_size(chip);
     if (!s_flash || (start % SIM_FLASH_SECTOR) != 0 || (len % SIM_FLASH_SECTOR) != 0 ||
-        (uint64_t)start + len > SIM_FLASH_SIZE) {
+        (uint64_t)start + len > limit) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!flash_write_allowed(start, len)) {
@@ -1611,8 +1760,8 @@ esp_err_t esp_flash_erase_region(esp_flash_t *chip, uint32_t start, uint32_t len
 
 esp_err_t esp_flash_write(esp_flash_t *chip, const void *buffer, uint32_t address, uint32_t length)
 {
-    (void)chip;
-    if (!s_flash || !buffer || (uint64_t)address + length > SIM_FLASH_SIZE) {
+    uint32_t limit = flash_accessible_size(chip);
+    if (!s_flash || !buffer || (uint64_t)address + length > limit) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!flash_write_allowed(address, length)) {
@@ -1626,9 +1775,76 @@ esp_err_t esp_flash_write(esp_flash_t *chip, const void *buffer, uint32_t addres
     return ESP_OK;
 }
 
+static void iram_check_os_funcs(const esp_flash_t *chip)
+{
+    if (chip && chip->os_func != NULL) {
+        if (chip->os_func->start) {
+            (void)chip->os_func->start(chip->os_func_data, 0);
+        }
+        if (chip->os_func->delay_us) {
+            (void)chip->os_func->delay_us(chip->os_func_data, 1);
+        }
+        if (chip->os_func->end) {
+            (void)chip->os_func->end(chip->os_func_data);
+        }
+        s_iram_audit.iram_os_installed = true;
+    }
+}
+
+static esp_err_t sim_drv_set_wp(esp_flash_t *chip, bool wp)
+{
+    (void)wp;
+    iram_check_os_funcs(chip);
+    return ESP_OK;
+}
+
+static esp_err_t sim_drv_erase_sector(esp_flash_t *chip, uint32_t sector_addr)
+{
+    iram_check_os_funcs(chip);
+    esp_err_t err = esp_flash_erase_region(chip, sector_addr, SIM_FLASH_SECTOR);
+    if (err == ESP_OK) {
+        s_iram_audit.iram_sector_erase_count++;
+        s_iram_audit.iram_erase_bytes += SIM_FLASH_SECTOR;
+    }
+    return err;
+}
+
+static esp_err_t sim_drv_erase_block(esp_flash_t *chip, uint32_t block_addr)
+{
+    iram_check_os_funcs(chip);
+    esp_err_t err = esp_flash_erase_region(chip, block_addr, 0x10000u);
+    if (err == ESP_OK) {
+        s_iram_audit.iram_block_erase_count++;
+        s_iram_audit.iram_erase_bytes += 0x10000u;
+    }
+    return err;
+}
+
+static esp_err_t sim_drv_read(esp_flash_t *chip, void *buf, uint32_t addr, uint32_t len)
+{
+    iram_check_os_funcs(chip);
+    return esp_flash_read(chip, buf, addr, len);
+}
+
+static esp_err_t sim_drv_write(esp_flash_t *chip, const void *buf, uint32_t addr, uint32_t len)
+{
+    iram_check_os_funcs(chip);
+    esp_err_t err = esp_flash_write(chip, buf, addr, len);
+    if (err == ESP_OK) {
+        s_iram_audit.iram_write_count++;
+    }
+    return err;
+}
+
+static esp_err_t sim_drv_wait_idle(esp_flash_t *chip, uint32_t timeout_us)
+{
+    (void)timeout_us;
+    iram_check_os_funcs(chip);
+    return ESP_OK;
+}
+
 esp_rom_spiflash_result_t esp_rom_spiflash_unlock(void)
 {
-    s_iram_audit.rom_flash_unlocked = true;
     return ESP_ROM_SPIFLASH_RESULT_OK;
 }
 

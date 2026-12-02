@@ -20,28 +20,28 @@ static const sim_book_t k_books[SIM_STORE_BOOKS] = {
     { k_title_hongloumeng, MP_STR_GB2312, 6144u },
 };
 
-/* 8 settings rows without storage item (moved to ABOUT). Values are static. */
+/* 9 settings rows without storage item (moved to ABOUT). Values are static. */
 static const char *const k_settings_labels[SIM_SETTINGS_ROWS] = {
-    "蓝牙", "锁屏", "锁屏展示", "阅读方向", "背光", "时间设置", "关于", "恢复原厂固件",
+    "蓝牙", "锁屏", "锁屏展示", "阅读方向", "背光", "时间设置", "阅读统计", "关于", "恢复原厂固件",
 };
 static const char *const k_settings_values[SIM_SETTINGS_ROWS] = {
-    NULL, "3分钟", "阅读数据", "横屏", "2档", NULL, NULL, NULL,
+    NULL, "3分钟", "阅读数据", "横屏", "2档", NULL, NULL, NULL, NULL,
 };
 static const uint8_t k_settings_kind[SIM_SETTINGS_ROWS] = {
     MP_ROW_TOGGLE, MP_ROW_VALUE, MP_ROW_VALUE, MP_ROW_VALUE, MP_ROW_VALUE,
-    MP_ROW_ACTION, MP_ROW_ACTION, MP_ROW_ACTION,
+    MP_ROW_ACTION, MP_ROW_ACTION, MP_ROW_ACTION, MP_ROW_ACTION,
 };
 
-/* 无背光设备（E2）设置页 7 行：隐藏背光项。 */
+/* 无背光设备（E2）设置页 8 行：隐藏背光项。 */
 static const char *const k_settings_e2_labels[SIM_SETTINGS_E2_ROWS] = {
-    "蓝牙", "锁屏", "锁屏展示", "阅读方向", "时间设置", "关于", "恢复原厂固件",
+    "蓝牙", "锁屏", "锁屏展示", "阅读方向", "时间设置", "阅读统计", "关于", "恢复原厂固件",
 };
 static const char *const k_settings_e2_values[SIM_SETTINGS_E2_ROWS] = {
-    NULL, "3分钟", "阅读数据", "横屏", NULL, NULL, NULL,
+    NULL, "3分钟", "阅读数据", "横屏", NULL, NULL, NULL, NULL,
 };
 static const uint8_t k_settings_e2_kind[SIM_SETTINGS_E2_ROWS] = {
     MP_ROW_TOGGLE, MP_ROW_VALUE, MP_ROW_VALUE, MP_ROW_VALUE, MP_ROW_ACTION,
-    MP_ROW_ACTION, MP_ROW_ACTION,
+    MP_ROW_ACTION, MP_ROW_ACTION, MP_ROW_ACTION,
 };
 
 /* 关于页单屏四行：版本、构建日期与 CMake PROJECT_VER 同步，第 4 行为存储占用。 */

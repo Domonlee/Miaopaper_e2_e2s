@@ -104,17 +104,17 @@
 
 | 地址区间 | 用途 | 校验特征 |
 |---|---|---|
-| `0x530000` | 暂存元数据头（4 KiB 扇区） | 魔数 `"MPOTASTG"`、格式版本、镜像总长与整包 SHA-256；启动会话前检查非 `0xFF` 且非该魔数的数据并拒绝覆写（`MP_ST_OTA_STAGE_DIRTY`），防止破坏未知数据 |
-| `0x540000..0x72FFFF` | 镜像本体暂存区（64 KiB 严格对齐） | 最大允许 `MP_OTA_MAX_IMAGE_SIZE = 0x1F0000`，同时运行时扫描分区表确保与所有已声明分区零重叠 |
+| `0x530000` | 暂存元数据头（4 KiB 扇区） | 魔数 `"MPOTASTG"`、格式版本、镜像总长与整包 SHA-256；同时支持严格识别并安全回收早期 `badapple` 遗留 `"BAPL"` v1（250×122）帧数据及其合法覆盖上界。若存在无法识别的非 `0xFF` 数据则拒绝覆写（`MP_ST_OTA_STAGE_DIRTY`），防止破坏未知数据 |
+| `0x540000..0x72FFFF` | 镜像本体暂存区（64 KiB 严格对齐） | 最大允许 `MP_OTA_MAX_IMAGE_SIZE = 0x1F0000`，同时运行时扫描分区表确保与所有已声明分区零重叠；探测物理 Flash 容量（`esp_flash_get_physical_size()`），若 Bootloader 头声明为 4 MiB 而物理实测 ≥ 8 MiB 则运行期同步扩展读写与 `mmap` 上限 |
 
 ### 4.2 命令规范
 
 | Opcode | 名称 | 请求载荷 | 应答载荷 | 说明 |
 |---|---|---|---|---|
-| `0x50` | 查询 OTA 信息 | 无 | 基础 10 B + 可选扩展后缀：`[0x50][0x00][proto_ver=1][max_size u32 BE][slot][flags][batt_pct]` +（MTU 足够时追加）`[app_elf_sha256 32B][ver_len][version][proj_len][project]` | `flags` 位定义：bit 0 充电中，bit 1 暂存环境就绪，bit 2 另一槽为原厂固件 `paperang_e2`，bit 3 处于锁屏态，bit 4 具备背光硬件。锁屏态下允许只读查询 |
-| `0x51` | 启动 OTA 会话 | `[total_len u32 BE][sha256 32B]` | 成功：`6 B [0x51][0x00][chunk_max u16 BE][window u16 BE]`；失败：`2 B [0x51][st]` | 校验 `total_len`（64 KiB 到 `0x1F0000`）、电量（未充电需 >= 20%）、运行槽合法且非 `paperang_e2`、暂存区无脏数据；默认流控窗口 `window = 4096 B` |
-| `0x52` | 分片写入镜像 | `[off u24 BE][data 1..chunk_max]` | `6 B [0x52][st][written u32 BE]` | 严格要求 `off == written`（或对已收到的重传包幂等返回最新高水位）；每跨过 1 KiB、收到重复包或到达最后一字节即回发进度通知 |
-| `0x53` | 校验并原地刷写 | 无 | 成功先回 `2 B [0x53][0x00]` 后延时 350 ms 重启；失败回 `2 B [0x53][st]` 并中止 | 刷新尾部缓冲并执行 **5 重安全校验**：镜像总长一致、整包 SHA-256 匹配、`esp_image_verify` 合法、芯片型号与 `esp_app_desc_t.project_name == "miaopaper_e2_e2s"` 一致、当前未低电。随后停蓝牙、关屏幕、停背光、卸载 SD 卡，进入纯 IRAM 关中断与关 Cache 函数通过 Mask ROM SPI Flash 接口把 `0x540000` 覆写至当前第三方运行槽并逐字校验，完成后软复位 |
+| `0x50` | 查询 OTA 信息 | 无 | 基础 10 B + 可选扩展后缀：`[0x50][0x00][proto_ver=1][max_size u32 BE][slot][flags][batt_pct]` +（MTU 足够时追加）`[app_elf_sha256 32B][ver_len][version][proj_len][project]`，末尾空间足够时再追加 6 B 诊断块 `[stage_reason u8][flash_mb u8][stage_head 4B]` | `flags` 位定义：bit 0 充电中，bit 1 暂存环境就绪，bit 2 另一槽为原厂固件 `paperang_e2`，bit 3 处于锁屏态，bit 4 具备背光硬件；`stage_reason` 编码：`0` 就绪，`1` 运行槽异常，`2` 安全启动/Flash 加密，`3` 物理 Flash 小于 8 MiB，`4` 暂存区与分区表重叠（`stage_head` 为分区大端地址），`5` 读暂存区失败，`6` 暂存区存在未知非空数据（`stage_head` 为首个非 `0xFF` 4 B 字）。锁屏态下允许只读查询 |
+| `0x51` | 启动 OTA 会话 | `[total_len u32 BE][sha256 32B]` | 成功：`6 B [0x51][0x00][chunk_max u16 BE][window u16 BE]`；失败：`2 B [0x51][st]` | 校验 `total_len`（64 KiB 到 `0x1F0000`）、电量（未充电需 >= 20%）、运行槽合法且非 `paperang_e2`、暂存区无脏数据，并一次性预擦除 `0x540000` 暂存数据区；默认流控窗口 `window = 8192 B` |
+| `0x52` | 分片写入镜像 | `[off u24 BE][data 1..chunk_max]` | `6 B [0x52][st][written u32 BE]` | 严格要求 `off == written`（或对已收到的重传包幂等返回最新高水位）；每跨过 2 KiB、收到重复包或到达最后一字节即回发进度通知（同水位 `ST_SEQ` 按 150 ms 节流防重发雪崩） |
+| `0x53` | 校验并原地刷写 | 无 | 成功先回 `2 B [0x53][0x00]` 后延时 350 ms 重启；失败回 `2 B [0x53][st]` 并中止 | 刷新尾部缓冲并执行 **5 重安全校验**：镜像总长一致、整包 SHA-256 匹配、`esp_image_verify` 合法、芯片型号与 `esp_app_desc_t.project_name == "miaopaper_e2_e2s"` 一致、当前未低电。随后停蓝牙、关屏幕、停背光、卸载 SD 卡，进入纯 IRAM 关中断与关 Cache 函数，复用同源 IDF IRAM Flash 驱动（含 64 KiB 块擦除与单扇区逐字校验）把 `0x540000` 覆写至当前第三方运行槽，完成后软复位 |
 | `0x54` | 中止 OTA | 无 | `2 B [0x54][0x00]` | 清理会话并释放物理按键屏蔽，不影响当前运行系统 |
 
 ---

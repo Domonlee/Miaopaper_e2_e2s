@@ -51,8 +51,8 @@
 | 蓝牙 NimBLE 协议栈 | 无 NVS 持久化与无配对绑定；开启 `ROLE_CENTRAL=y` 与 `GATT_CLIENT=y`；`ATT_PREFERRED_MTU=247`；主机任务栈 `6144` B | 开启 Central 与 Client 仅用于在连上不支持主动发 MTU 的 PC 主机时由设备侧主动发起 ATT MTU 协商，系统不执行主动扫描（`sdkconfig.defaults:28-33`） |
 | NimBLE 缓冲区（v6 符号名） | `TRANSPORT_ACL_FROM_LL_COUNT=24`、`TRANSPORT_ACL_SIZE=255`、`TRANSPORT_EVT_SIZE=70`、`MSYS_1_BLOCK_COUNT=24` | 对齐 IDF v6 重命名规则，将默认 12 块 `msys_1` 扩为 24 块以承接蓝牙传书流突发窗（`sdkconfig.defaults:39-49`） |
 | Wi-Fi 与 PHY | `CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=n`、`CONFIG_ESP_WIFI_NVS_ENABLED=n` | 严守不写 `phy_init` 与不污染 NVS 红线 |
-| 电源管理与轻睡 | `CONFIG_PM_ENABLE=y`、`FREERTOS_USE_TICKLESS_IDLE=y`（空闲门限 3 tick）、`BT_CTRL_MODEM_SLEEP=y`（Mode 1、主晶振保电） | 开启 DFS 40 MHz 到 240 MHz 动态调频、Tickless 自动轻睡与 BLE 调制解调器休眠 |
-| 外部慢时钟 | `CONFIG_RTC_CLK_SRC_EXT_CRYS=y`、`CONFIG_RTC_CLK_CAL_CYCLES=1024` | 优先使用外部 32.768 kHz 晶振保证熄屏与深睡走时（未焊晶振板卡自动回退内部 RC） |
+| 电源管理与轻睡 | `CONFIG_PM_ENABLE=y`、`FREERTOS_USE_TICKLESS_IDLE=y`（空闲门限 3 tick）、`BT_CTRL_MODEM_SLEEP=n` | 开启 DFS 40 MHz 到 240 MHz 动态调频与 Tickless 自动轻睡；关闭 BLE Modem Sleep 使蓝牙按需开启期间持 `btLS` 锁稳频发包，关闭蓝牙彻底卸载协议栈后立即释放锁恢复自动轻睡 |
+| 外部慢时钟 | `CONFIG_RTC_CLK_SRC_EXT_CRYS=y`、`CONFIG_RTC_CLK_CAL_CYCLES=1024` | 对齐原厂 `1.3.739`；经 `mp_clock_hw` 并行预热补锁外部 32.768 kHz 晶振（满足 IDF v6.1.1 `±500 ppm` 校验），确认无晶振板卡切换至抗降压慢走的 `RC_FAST_D256`，并通过 `esp_set_time_from_rtc()` 与单次深睡同步消除漂移跳变 |
 
 ### 2.2 硬件分区表（`partitions.csv`）
 
@@ -79,7 +79,7 @@
 | **目录与辅助文件并发边界 (`mp_store` 与 `storage`)** | 早期锁屏、字库、设置与目录写缺少统一锁保护；且未隔离 `storage_remount()` | **部分收敛，保留明确边界**：`mp_store.c` 现已将目录、锁屏、字库、进度、设置、统计、时钟快照全路径纳回统一递归互斥量保护并加强 `fsync`；`mp_clock_save()` 与锁屏写走 `.tmp` 与 `.bak` 切换。但 **`mp_settings_save()` 与 `mp_stats_save()` 仍为先 `unlink` 后重建写文件**（含 `fsync`，`mp_store.c:1236,1299`）；`mp_store` 全接口仍返回 `0` 与 `-1` 配 `mp_store_error()` 文本，未抽离 `mp_err_t` 枚举；**系统未实现 `mp_store_sync_close()`**，因此应用层严禁在写期私自调用 `storage_remount()`。 |
 | **字库双真相与渲染关系 (`mp_store`)** | 早期磁盘标记 `s_hdr[5]` 与 `mp_store_font_ok()` 判断偶有分叉 | **契约维持**：固件正文与标题永远依赖 `text` 组件内嵌的 `hz16_gb2312.bin`，不读取 SD 上的 `/sdcard/mp/font.bin`；保留 `0x16..0x18` 上传接口仅用于维持上游网页端兼容。 |
 | **OED (JD79653) 黑屏与 5 s 全刷阻滞 (`e2s_epd` / `display`)** | 早期仅写 `0x13` 缺 5×56 B LUT 使 E2 刷出纯黑屏；`display` 原有 5 s 最小间隔等待与 45 s 空闲全刷会引发按键卡顿或读页突袭刷屏 | **已解决并升级**：`e2s_epd/epd.c` 已注入 OED 5×56 B 波形 LUT 及正确空闲轮询（与 3000 ms BUSY 超时）；`display/display.c` 已取消 5 s 间隔强等与 45 s 空闲后台全刷，改用仅周期计数的页内合并 GC 与无周期唤醒阻塞；新增面板硬件深睡 `epd_deep_sleep()`（BOE `0x10 0x01`，OED `0x41 0x07` + `0x07 0xA5`）并停用未接实物的 `0x40` 温度读取。 |
-| **背光硬件与深睡支持 (`mp_backlight` / `power`)** | 原型阶段不认识 AW2023 背光及未接通 ESP32-S3 深睡 | **已解决（应用编排，组件接口保留桩）**：`mp_backlight.c` 实现 I2C `0x45` 探测与 4 档调光，E2 未检测到芯片即自动隐藏菜单并回收 I2C 总线锁；深睡全流程改由 `mp_app.c` 统一编排进 EXT1（`GPIO8` 按住 1 秒解锁唤醒，结合 `GPIO5` 检测变化）加 SDMMC 引脚浮空隔离。`components/power/power_battery.c:426-434` 中的 `power_enter_deep_sleep()` 接口因冻结契约仍直接返回 `ESP_ERR_NOT_SUPPORTED`。 |
+| **背光硬件与深睡支持 (`mp_backlight` / `power`)** | 原型阶段不认识 AW2023 背光及未接通 ESP32-S3 深睡 | **已解决并加固（应用编排，组件接口保留桩）**：`mp_backlight.c` 实现 I2C `0x45` 探测与 4 档调光，E2 未检测到芯片即自动隐藏菜单并回收 I2C 总线锁；关背光与锁屏/深睡前无条件释放 `i2c_master` 总线并仅在持防轻睡锁时开启总线，异常自愈采用总线重建加软件 GPIO 9-SCL/STOP 解卡并结合 `s_rtc.has_backlight` 跨深睡恢复提示与寄存器实态校验；深睡全流程由 `mp_app.c` 统一编排进 EXT1（`GPIO8` 按住 1 秒解锁唤醒，结合 `GPIO5` 检测变化）加 SDMMC 引脚浮空隔离。`components/power/power_battery.c:426-434` 中的 `power_enter_deep_sleep()` 接口因冻结契约仍直接返回 `ESP_ERR_NOT_SUPPORTED`。 |
 
 ---
 
@@ -134,7 +134,7 @@
 真机深睡不再受限于早期原型状态，已通过如下软硬件协同路径打通并交付使用：
 
 1. 进入深睡前保存时钟快照与阅读进度、刷清锁屏图全刷、关闭 BLE（若开启）、调用 `epd_deep_sleep()` 将屏幕切入物理睡眠并释放 SPI3 使其 6 条显示信号浮空、卸载 SD 卡卷并拉高 `GPIO34` 给 SD NAND 断电且将 SDMMC 6 线设为悬空高阻。
-2. EXT1 唤醒配置：未充电时同时监听 `GPIO8` 与 `GPIO5` 任意高低电平事件，充电状态下仅监听 `GPIO8`，按住 `GPIO8`（`○`）满 1 秒完成身份解锁判定（`mp_app_early_wake_check()` 在开机最前 `540 ms` 窗口检核按键保持时长，短按误触立刻回睡）。
+2. EXT1 唤醒配置：未充电时同时监听 `GPIO8` 与 `GPIO5` 任意高低电平事件，充电状态下仅监听 `GPIO8`，按住 `GPIO8`（`○`）完成唤醒（`mp_app_early_wake_check()` 在开机最前 `240 ms` 窗口检核按键保持时长，叠加 512 周期冷启动耗时共约 `0.62~0.72` 秒，短按误触立刻回睡，并将时钟锁定与按需蓝牙启栈放到首帧全刷之后并行重叠）。
 
 ### 6.3 原厂切换安全约束 (`recovery`)
 
@@ -184,6 +184,6 @@
 ## 9. 需在真机重点观测的风险项
 
 1. **GPIO5 内部上拉与硬件适配**：不同版本主板的外部充电口分压电路可能存在差异，首台新批次样机应验证充电与断开状态下电平是否符合预期的 `LOW=charging`。
-2. **外部 32.768 kHz 晶振实装覆盖率**：若部分设备主板上未焊接外部晶振，系统启动即自动退回内部 150 kHz RC 并靠每次开屏重启及 `clock.bin` 快照兜底，长时间离网熄屏的精度会弱于带外置晶振设备。
+2. **外部 32.768 kHz 晶振实装覆盖率与自适应兜底**：启动阶段 `mp_clock_hw_kick_xtal32k()` 与 `mp_clock_hw_finalize_slow_clk()` 先尝试在并行初始化后补锁 32.768 kHz 外部晶振（避免冷起振慢于启动窗被 IDF v6.1.1 `±500 ppm` 校验误退回内部 `RC_SLOW`）；若主板确认未焊外部晶振，固件自动切换至休眠保持稳压的 `RC_FAST_D256`（由 `s_rtc.no_xtal32k` 跨深睡保持并在误触重睡前经 `mp_clock_hw_ensure_rc_fast_for_sleep()` 维持）并结合 `clock.bin` 快照兜底，避免内部 `RC_SLOW` 在轻/深睡降压后出现每小时数分钟慢走；其长期基准精度仍取决于内部 `RC_FAST` 出厂温漂，低于外置石英晶振板卡。
 3. **跨固件 SD 卡存储共享**：在原厂固件与本固件来回切换使用时，各自读写不同前缀子目录（原厂用 `/sdcard/bk` 与 `/sdcard/cache`，本固件仅限 `/sdcard/mp`），应避免将整张 SD NAND 空间写满影响另一套系统正常运行。
 4. **主机模拟的物理边界**：SPI 真实电平延时、`adc_cali` 实测分压曲线及真实蓝牙无线抗干扰表现仅能以实机测量结果为准，主机桩回归仅保障逻辑、状态机及命令序列正确性。

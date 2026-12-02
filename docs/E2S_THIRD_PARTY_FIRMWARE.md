@@ -51,19 +51,19 @@
 
 ### 4.1 冷启动 PHY 校准与关后再开射频自愈
 
-1. **NVS PHY 读取边界**：由于绝对禁止初始化或改写原厂 NVS 分区，`CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE` 常保持关闭状态。早年实验发现冷启动直接做全量 RF 校准在低电下偶发协议栈报成功但射频未发波的现象，建议保持电源锁护航发射期间稳定。
-2. **ESP32-S3 关闭再重启蓝牙后扫描不到设备（`v1.2.2` 修复）**：在 ESP-IDF v6.1.1 上，如果关闭蓝牙时执行了 `nimble_port_stop()`、`nimble_port_deinit()` 并停掉了 BT 控制器与 Modem 电源域，再次调用 `mp_ble_start()` 时常出现广播虽返回 0 但空中无信号发出的故障。根因在于控制器关闭清除了 `phy_init` 相关就绪状态而重新拉起 Modem 时未重建数字寄存器基线。定型解决方案（见 `main/mp_ble.c`）：
-   - 初始化阶段调用 `esp_phy_modem_init(0)` 锁定并维持固定的 84 B PHY 数字寄存器备份缓冲区；
-   - 每次 `mp_ble_stop()` 停控并关闭 Modem 后补调一次 `phy_init_flag()` 重置就绪标记，使下次重新上电时重新对齐 PHY 寄存器；
-   - 在启停与初始化关键期持有 `ESP_PM_APB_FREQ_MAX` 与 `ESP_PM_NO_LIGHT_SLEEP` PM 锁，避免自动轻睡切频打断射频校准；
-   - 主广播包（29 B）中同时直接携带完整设备名 `MPP_E2S` 与 `0x181A` Service Data，并将广播间隔设为 300 ms（`480 * 0.625 ms`），避免手机被动扫描漏包。
+1. **NVS PHY 读取边界与蓝牙开启期 PM 策略**：由于绝对禁止初始化或改写原厂 NVS 分区，`CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE` 常保持关闭状态。ESP32-S3 在关闭 `CONFIG_PM_SLP_IRAM_OPT` 时，Auto Light Sleep 的退出开销约 `8.6 ms`，而 BLE Modem Sleep 的定时唤醒提前量仅 `1.8 ms`，二者并存会导致深睡唤醒或轻睡重启蓝牙后射频唤醒失步哑火；同时打开 `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP` 也会引发轻睡后重开蓝牙 PHY/I2C 外设异常。因此固件对齐原厂 `1.3.739` 关闭 `CONFIG_BT_CTRL_MODEM_SLEEP` 与 `CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`，使蓝牙按需开启期间（最多 2–10 分钟）由控制器持有 `btLS` 与应用侧 `mp_ble_run`（禁轻睡 + CPU 240 MHz）锁共同稳定射频与协议栈运行，并同步控制原厂蓝牙使能脚 `GPIO3`（开启前置高稳态 10 ms、关闭后置低 10 ms）且在二次拉起后显式固化 `+9 dBm`（`ESP_PWR_LVL_P9`）发射功率；蓝牙关闭时彻底卸载协议栈并释放全部 PM 锁，随后 10 秒自动切入 Deep Sleep 保持微安级待机功耗。
+2. **ESP32-S3 彻底停栈后的 PHY 恢复（`v1.2.2` / `v1.3` 修复）**：在 ESP-IDF v6.1.1 上，如果关闭蓝牙时执行了 `nimble_port_stop()`、`nimble_port_deinit()` 并停掉了 BT 控制器与 Modem 电源域，再次调用 `mp_ble_start()` 时常出现广播虽返回 0 但空中无信号发出的故障。根因在于控制器关闭释放了 PHY 数字寄存器备份缓冲区且 ESP32-S3 漏调 `phy_init_flag()`，导致重新拉起 Modem 时未重建频点表与寄存器基线。定型解决方案（见 `main/mp_ble.c`）：
+   - 首次初始化阶段调用 `esp_phy_modem_init(SLEEP_MODEM_BT)` 钉住 84 B PHY 数字寄存器备份缓冲区；
+   - 每次 `mp_ble_stop()` 停控并关闭 Modem 后对称调用 `ble_svc_gatt_deinit()` 与 `phy_init_flag()` 重置就绪标记，使下次重新上电时先重建 RF 频点表并恢复 21 个 PHY 数字寄存器；
+   - 在启停与初始化关键期持有 `ESP_PM_CPU_FREQ_MAX`（240 MHz）与 `ESP_PM_NO_LIGHT_SLEEP` 锁，同步等待超时时间放宽至 `3000 ms` 并严格核对底层 `ble_gap_adv_active()` 真实态，未拉起即完整回滚并报错；
+   - 主广播包（29 B）中同时直接携带完整设备名 `MPP_E2S` 与 `0x181A` Service Data，并将广播间隔缩短为 `100 ms`（`160 * 0.625 ms`），大幅提高手机被动扫描首包发现率。
 
 ### 4.2 按键、背光、充电与时钟硬件经验
 
 - **五键实际物理引脚映射**：GPIO2 为左键 `◀`（`KEY_PREV`）、GPIO6 为右键 `▶`（`KEY_NEXT`）、GPIO4 为胶囊菜单键 `▭`（`KEY_FUNC`）、GPIO7 为取消键 `×`（`KEY_MENU`）、GPIO8 为确认键 `○`（`KEY_OK`），全部低电平有效。原厂配置并未开启硬件内部上拉，但固件中启用 GPIO 内部上拉与空闲低电平中断轻睡唤醒表现稳定可靠。
-- **E2 与 E2S 背光自适应**：E2S 搭载 AW2023 三通道驱动（I2C 地址 `0x45`，chip ID `0x09`，SDA=GPIO35，SCL=GPIO18，400 kHz），E2 硬件无此芯片。固件开机只读探测 `0x45`，无应答立即释放 I2C 总线并禁用全部背光界面与手势，可同一份 `.bin` 通刷 E2 和 E2S。
+- **E2 与 E2S 背光自适应及休眠自愈**：E2S 搭载 AW2023 三通道驱动（I2C 地址 `0x45`，chip ID `0x09`，SDA=GPIO35，SCL=GPIO18，100 kHz 内部上拉），E2 硬件无此芯片。固件避免使用容易与 STANDBY/弱上拉冲突的 0-byte `i2c_master_probe()`，改为开机直读 `REG 0x00` 校验芯片 ID `0x09`，冷启动无应答立即干净移除设备并销毁 I2C 总线且禁用全部背光界面与手势，可同一份 `.bin` 通刷 E2 和 E2S。针对 ESP32-S3 开启 `CONFIG_PM_SLP_DISABLE_GPIO=y` 自动轻睡导致 `GPIO35`/`RTC_GPIO18` 引脚隔离、`i2c_master_bus_rm_device()` 在异常总线状态拒删设备造成 I2C 端口泄漏、以及芯片 `i2c_master_bus_reset()` 假成功缺陷：固件保证仅在持有 `ESP_PM_NO_LIGHT_SLEEP` 锁时维持 I2C 总线存活，重建前先解除 `RTC_GPIO18` 锁存与模拟态并先 reset 再删设备防泄漏，关背光/锁屏待机/深睡前无条件销毁总线（且不重复打扰已入 STANDBY 芯片）；对跨深睡 `s_rtc.has_backlight` 已明确记录为 E2S 的实机，早检阶段仅温和探测并交 `mp_app_boot()` 完整重试，即便发生瞬态 I2C 探测失败也严禁降级成 E2 隐藏设置项或屏蔽长按 `▭` 浮窗。
 - **电源与充电控制**：GPIO45 为电池分压电路使能脚（采样时短暂拉高，深睡前必须拉低并锁存防漏电）；GPIO5 为充电插入检测输入脚（低电平表示正在充电，可用于中断亮屏和深睡 EXT1 唤醒，但在充电中切忌继续把 GPIO5 放进低电平唤醒掩码以免秒醒循环）；GPIO34 为内置 SD NAND 供电开关（低电平供电、高电平断电，轻睡期间需要 `gpio_hold_en(34)` 维持低电平防止掉卡，深睡前卸载并置高锁存同时把 6 根 SDMMC 信号线置浮空防 ESD 倒灌）。
-- **外部 32.768 kHz 晶振**：板载外部低频晶振可用，启用 `CONFIG_RTC_CLK_SRC_EXT_CRYS=y`、睡前调用 `esp_sync_timekeeping_timers()` 并开启 `ESP_PD_DOMAIN_XTAL32K` 深睡不断电，即可保证跨深睡精确走时；再配合 SD `/sdcard/mp/clock.bin` 快照应对电池耗尽重启。
+- **外部 32.768 kHz 晶振与跨休眠时钟精度**：原厂 `1.3.739` 未配外置 I2C RTC 芯片，且空置 `GPIO15`/`GPIO16` 给外部 32.768 kHz 晶振。针对 ESP-IDF v6.1.1 新增的 `±500 ppm` 严苛晶振校验门限、退回内部 RC 后 10 周期睡前重校伴随休眠 RTC 域降压导致慢走，以及 `settimeofday()` / 睡前重复调用 `esp_sync_timekeeping_timers()` 引入的偏移跳变，现行固件已全面收敛为自适应慢时钟与快速唤醒流水线：`sdkconfig.defaults` 采用 `CONFIG_RTC_CLK_CAL_CYCLES=512` 将冷启动校验耗时减半，并在未知硬件态下由 `mp_clock_hw_kick_xtal32k()` 预热晶振、首帧提交后的墨水屏物理全刷并行窗口内经 `mp_clock_hw_finalize_slow_clk()` 按 `1024` 周期精校锁定 `XTAL32K`；若确认未焊 32k 晶振则关闭起振驱动改切 `RC_FAST_D256`（启用休眠 `NODROP` 稳压并在跨深睡唤醒跳过冗余晶振探测及误触重睡前通过 `mp_clock_hw_ensure_rc_fast_for_sleep()` 维持），杜绝 `RC_SLOW` 休眠降压降频；同时通过 `esp_set_time_from_rtc()` 先对齐偏移再写墙钟、移除睡前与 `esp_deep_sleep_start()` 重复的 `esp_sync_timekeeping_timers()` 调用，配合 `ESP_PD_DOMAIN_XTAL32K` 与 SD `/sdcard/mp/clock.bin` 快照保证运行、轻睡与跨深睡持续精准走时。
 
 ## 5. 开发与调试实用方法
 

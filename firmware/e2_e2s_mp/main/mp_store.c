@@ -79,6 +79,9 @@ static uint16_t s_wslot = MP_SLOT_INVALID;
  * 文件真实大小（PORT_SPEC §6.6-1）。 */
 static uint32_t s_wdeclared;
 static uint32_t s_wwritten;
+/* 4 KiB 顺序写聚合缓冲：把每包 243 B 小写聚合为整扇区块写入 SD，消除高频读-改-写瓶颈。 */
+static uint8_t s_wbuf[4096];
+static size_t s_wbuf_len;
 
 static void set_err(const char *msg)
 {
@@ -111,6 +114,23 @@ static int write_all(int fd, const void *buf, size_t len)
         p += n;
         len -= (size_t)n;
     }
+    return 0;
+}
+
+static int flush_book_wbuf_locked(void)
+{
+    if (s_wbuf_len == 0u) {
+        return 0;
+    }
+    if (s_wfd < 0) {
+        s_wbuf_len = 0u;
+        return -1;
+    }
+    if (write_all(s_wfd, s_wbuf, s_wbuf_len) != 0) {
+        set_err("book write failed");
+        return -1;
+    }
+    s_wbuf_len = 0u;
     return 0;
 }
 
@@ -581,6 +601,7 @@ int mp_store_begin(uint16_t idx, const char *title, uint32_t len, uint8_t enc)
         close(s_wfd);
         s_wfd = -1;
     }
+    s_wbuf_len = 0u;
     build_entry(s_entries[idx], MP_FLAG_UPLOADING, title, len,
                 enc == MP_ENC_GB2312 ? MP_ENC_GB2312 : MP_ENC_ASCII);
     int rc = flush_catalog_locked();
@@ -599,6 +620,7 @@ int mp_store_begin(uint16_t idx, const char *title, uint32_t len, uint8_t enc)
             s_wslot = idx;
             s_wdeclared = len;
             s_wwritten = 0;
+            s_wbuf_len = 0u;
         }
     }
     give();
@@ -616,13 +638,27 @@ int mp_store_write(uint16_t idx, uint32_t off, const void *buf, size_t len)
             set_err("book write beyond declared length");   /* 含 32 位溢出 */
         } else if (off != s_wwritten) {
             set_err("book write gap/overlap");              /* 空洞：主机丢了包 */
-        } else if (lseek(s_wfd, (off_t)off, SEEK_SET) < 0) {
-            set_err("book write seek failed");
-        } else if (write_all(s_wfd, buf, len) != 0) {
-            set_err("book write failed");
         } else {
-            s_wwritten = off + (uint32_t)len;
-            rc = 0;
+            const uint8_t *src = (const uint8_t *)buf;
+            size_t rem = len;
+            bool ok = true;
+            while (rem > 0u) {
+                size_t space = sizeof(s_wbuf) - s_wbuf_len;
+                size_t take_n = (rem < space) ? rem : space;
+                memcpy(s_wbuf + s_wbuf_len, src, take_n);
+                s_wbuf_len += take_n;
+                src += take_n;
+                rem -= take_n;
+                if (s_wbuf_len == sizeof(s_wbuf) &&
+                    flush_book_wbuf_locked() != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                s_wwritten = off + (uint32_t)len;
+                rc = 0;
+            }
         }
     }
     give();
@@ -662,6 +698,8 @@ int mp_store_finish(uint16_t idx)
         bool ok = false;
         if (s_wwritten != s_wdeclared) {
             set_err("book finish: written != declared");
+        } else if (flush_book_wbuf_locked() != 0) {
+            /* 错误信息已由 flush_book_wbuf_locked 写入 s_err */
         } else if (fstat(s_wfd, &st) != 0) {
             set_err("book finish: fstat failed");
         } else if (st.st_size != (off_t)s_wdeclared) {
@@ -715,6 +753,7 @@ void mp_store_abort(uint16_t idx)
         s_wslot = MP_SLOT_INVALID;
         s_wdeclared = 0;
         s_wwritten = 0;
+        s_wbuf_len = 0u;
         char path[64];
         book_path(idx, path, sizeof(path));
         (void)unlink(path);
@@ -742,6 +781,7 @@ int mp_store_delete(uint16_t idx)
         s_wslot = MP_SLOT_INVALID;
         s_wdeclared = 0;
         s_wwritten = 0;
+        s_wbuf_len = 0u;
     }
     char path[64];
     book_path(idx, path, sizeof(path));

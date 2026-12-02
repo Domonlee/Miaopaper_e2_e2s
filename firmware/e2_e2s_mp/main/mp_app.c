@@ -48,6 +48,7 @@
 #include "display.h"
 #include "input.h"
 #include "mp_backlight.h"
+#include "mp_clock_hw.h"
 #include "mp_hints.h"
 #include "mp_ota.h"
 #include "mp_page.h"
@@ -139,6 +140,8 @@ static uint32_t s_up_notified;
 static uint32_t s_up_chars;          /* 实时统计的字数（信息页用） */
 static uint8_t s_up_enc;
 static uint8_t s_up_gbk_lead;
+static uint32_t s_ota_seq_last_written;
+static uint32_t s_ota_seq_last_ms;
 
 /* 错误页种类（MP_SCREEN_ERROR 的三种来源，PORT_SPEC §1.9.7 / COPY_DECK §2.8/§2.10）。 */
 enum { ERR_NONE = 0, ERR_STORAGE, ERR_RECOVERY, ERR_DISPLAY };
@@ -155,6 +158,7 @@ static uint8_t s_booted;
 static uint8_t s_stats_dirty;
 static uint32_t s_read_ts_ms;
 static uint16_t s_read_rem_ms;
+static uint16_t s_read_page_secs; /* 当前页连续活跃阅读已累计秒数（封顶 MP_READ_PAGE_MAX_S） */
 static uint8_t s_read_tracking;
 static uint32_t s_stats_last_save_ms;
 static TaskHandle_t s_app_task;
@@ -168,10 +172,11 @@ RTC_DATA_ATTR static struct {
     uint16_t book_idx;
     uint8_t time_synced;       /* 1 = POSIX RTC 已初始化，可跨深睡连续走时 */
     uint8_t clock_calibrated;  /* 1 = 时间曾对时/恢复过，允许落盘 clock.bin */
-    uint8_t has_backlight;     /* 1 = E2S 探测到 AW2023 背光芯片，深睡满 1 秒立刻预亮 */
-    uint8_t backlight_level;   /* 进深睡前保存的背光档位（0..3） */
+    uint8_t has_backlight;     /* 1 = E2S 探测到 AW2023 背光芯片，唤醒后保留 E2S 背光适配提示 */
+    uint8_t no_xtal32k;        /* 1 = 确认硬件无外部 32.768 kHz 晶振，休眠须保持 RC_FAST_D256 */
     uint32_t char_pos;
 } s_rtc;
+static uint8_t s_no_xtal32k;           /* 缓存本机是否确认缺少外部 32.768 kHz 晶振 */
 static uint8_t s_woke_unlock;          /* 本次冷启动是否通过长按 ○ 从锁屏深睡成功唤醒 */
 static uint8_t s_woke_charge;          /* 本次冷启动是否由插充电器 EXT1 唤醒 */
 static uint32_t s_clock_saved_unix;    /* 上次写入 /sdcard/mp/clock.bin 的时间戳 */
@@ -190,7 +195,7 @@ static uint8_t s_pm_upload_held;
 static char s_buf_date[48];
 static char s_buf_mid[24];
 static char s_buf_space[64];
-static char s_buf_set[9][32];
+static char s_buf_set[10][32];
 static char s_buf_about[4][72];
 static char s_buf_info[96];
 static char s_buf_info_act[MP_INFO_ACT_ROWS][32];
@@ -209,6 +214,19 @@ static uint8_t s_toc_win_valid;
 static uint32_t now_ms(void)
 {
     return (uint32_t)rc_now_ms();
+}
+
+void mp_app_set_no_xtal32k(bool no_xtal)
+{
+    s_no_xtal32k = no_xtal ? 1u : 0u;
+    if (s_rtc.magic == MP_RTC_MAGIC) {
+        s_rtc.no_xtal32k = s_no_xtal32k;
+    }
+}
+
+bool mp_app_known_no_xtal32k(void)
+{
+    return (s_rtc.magic == MP_RTC_MAGIC && s_rtc.no_xtal32k != 0u);
 }
 
 static void IRAM_ATTR app_wake(void)
@@ -280,6 +298,9 @@ static void sleep_hold_power_pins(void)
         (void)gpio_reset_pin(sd_pins[i]);
         (void)gpio_set_pull_mode(sd_pins[i], GPIO_FLOATING);
     }
+
+    /* 同步彻底浮空背光 I2C 引脚并关闭内部上拉，防止深睡期间向断电外设倒灌漏电。 */
+    mp_backlight_pins_float();
 
     /* 先解除运行期锁存状态，再精确锁存分压使能(低)与 SD 电源(高)两脚。 */
     (void)gpio_hold_dis(BOARD_VBAT_EN_GPIO);
@@ -409,16 +430,16 @@ void mp_app_early_wake_check(void)
         if (elapsed >= MP_WAKE_HOLD_MS) {
             s_woke_unlock = 1;
             s_rtc.deep_locked = 0;
-            /* 满 1 秒放行瞬间即刻点亮背光（无需等 SD/显示初始化），告知用户已唤醒可松手。 */
-            if (s_rtc.has_backlight && s_rtc.backlight_level > 0u) {
-                (void)mp_backlight_prelight(s_rtc.backlight_level);
-            }
+            /* 绝不在外设上电稳压前触碰 I2C 总线，统一交由 mp_app_boot() 在 storage_init()/display_init()/power_init() 完成后点亮背光。 */
             return;
         }
 
-        /* 短按误触：不挂载存储/屏幕，原样回到深睡状态并保持充电脚唤醒与走时锚定。 */
+        /* 短按误触：不挂载存储/屏幕，原样回到深睡状态并保持充电脚唤醒与走时基准。
+         * 若本机已知无 32k 晶振，在 esp_deep_sleep_start() 内部同步前恢复 RC_FAST_D256 防止降压慢走。 */
         sleep_hold_power_pins();
-        esp_sync_timekeeping_timers();
+        if (s_rtc.no_xtal32k) {
+            mp_clock_hw_ensure_rc_fast_for_sleep();
+        }
         enter_ext1_deep_sleep(sleep_lock_wake_mask());
     }
 
@@ -765,7 +786,7 @@ static void build_space_line(void)
              (unsigned)(total_t / 10u), (unsigned)(total_t % 10u));
 }
 
-/* 设置页项定义与动态顺序表：有背光 8 行，无背光 7 行。 */
+/* 设置页项定义与动态顺序表：有背光 9 行，无背光 8 行。 */
 typedef enum {
     SET_ITEM_BLE = 0,
     SET_ITEM_SLEEP,
@@ -773,12 +794,16 @@ typedef enum {
     SET_ITEM_READ_DIR,
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
+    SET_ITEM_READ_STATS,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
     SET_ITEM_COUNT,
 } set_item_t;
 
-/* 有背光（E2S）：8 行。 */
+_Static_assert((size_t)SET_ITEM_COUNT <= sizeof(s_buf_set) / sizeof(s_buf_set[0]),
+               "s_buf_set capacity mismatch");
+
+/* 有背光（E2S）：9 行。 */
 static const uint8_t k_set_items_bl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
@@ -786,17 +811,19 @@ static const uint8_t k_set_items_bl[] = {
     SET_ITEM_READ_DIR,
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
+    SET_ITEM_READ_STATS,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
 };
 
-/* 无背光（E2）：7 行，隐藏背光项。 */
+/* 无背光（E2）：8 行，隐藏背光项。 */
 static const uint8_t k_set_items_nobl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
     SET_ITEM_LOCK_DISP,
     SET_ITEM_READ_DIR,
     SET_ITEM_TIME,
+    SET_ITEM_READ_STATS,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
 };
@@ -881,6 +908,10 @@ static void settings_fill(mp_ui_state_t *v, const uint8_t *items, uint8_t count)
             break;
         case SET_ITEM_TIME:
             r->label = "时间设置";
+            r->kind = MP_ROW_ACTION;
+            break;
+        case SET_ITEM_READ_STATS:
+            r->label = "阅读统计";
             r->kind = MP_ROW_ACTION;
             break;
         case SET_ITEM_ABOUT:
@@ -1102,6 +1133,15 @@ static void view_time_set(mp_ui_state_t *v)
     v->time_step = mp_app_state.time_step;
 }
 
+static void view_read_stats(mp_ui_state_t *v)
+{
+    v->left.text = "阅读统计";
+    v->left.enc = MP_STR_UTF8;
+    v->mid = NULL;
+    v->read_mins = mp_stats.read_secs / 60u;
+    v->read_chars = mp_stats.read_chars;
+}
+
 static void view_lock(mp_ui_state_t *v)
 {
     v->lock_img = s_lock_img;
@@ -1292,6 +1332,9 @@ bool mp_app_view(mp_ui_state_t *out)
     case MP_SCREEN_BACKLIGHT:
         view_backlight(out);
         break;
+    case MP_SCREEN_READ_STATS:
+        view_read_stats(out);
+        break;
     case MP_SCREEN_LOW_BATT:
         out->time_valid = 0;
         out->bl_popup = 0;
@@ -1377,30 +1420,91 @@ static void flush_stats(void)
     }
 }
 
-/* 基于单调毫秒差分累计阅读时长，避免 Tickless Idle 下需要每秒唤醒计秒。 */
+static void stats_add_sat(uint32_t *dst, uint32_t delta)
+{
+    if (*dst > UINT32_MAX - delta) {
+        *dst = UINT32_MAX;
+    } else {
+        *dst += delta;
+    }
+}
+
+static void read_page_window_reset(void)
+{
+    s_read_page_secs = 0;
+}
+
+/* 基于单调毫秒差分累计阅读时长，避免 Tickless Idle 下需要每秒唤醒计秒。
+ * 防御重点：
+ *   1) diff <= 0 时（含 poll_pending_ok 内刚推进过基准后的旧快照，或极端抖动）直接忽略，
+ *      严禁回拨锚点或触发无符号减法下溢暴增；
+ *   2) 仅在纯正阅读态（无上传/无调试/无背光或充电遮挡浮窗）才计入；
+ *   3) 每停留同一页最多累计 MP_READ_PAGE_MAX_S 秒，超过后自动暂停，翻页重新开启额度。 */
 static void read_time_flush(uint32_t now)
 {
     if (mp_app_state.screen == MP_SCREEN_READ && mp_app_state.book_open &&
-        !mp_app_state.uploading && !mp_app_state.debug_mode) {
+        !mp_app_state.uploading && !mp_app_state.debug_mode &&
+        !mp_app_state.bl_popup && !mp_app_state.charge_popup) {
         if (s_read_tracking) {
-            uint32_t dt = (uint32_t)(now - s_read_ts_ms) + s_read_rem_ms;
-            uint32_t sec = dt / 1000u;
-            s_read_rem_ms = (uint16_t)(dt % 1000u);
-            if (sec > 0) {
-                mp_stats.read_secs += sec;
-                s_stats_dirty = 1;
+            int32_t diff = (int32_t)(now - s_read_ts_ms);
+            if (diff <= 0) {
+                return;
             }
+            s_read_ts_ms = now;
+            if (s_read_page_secs < MP_READ_PAGE_MAX_S) {
+                uint64_t dt = (uint64_t)(uint32_t)diff + (uint64_t)s_read_rem_ms;
+                uint32_t sec = (uint32_t)(dt / 1000u);
+                uint16_t rem = (uint16_t)(dt % 1000u);
+                uint32_t cap = (uint32_t)(MP_READ_PAGE_MAX_S - s_read_page_secs);
+                uint32_t add_s = sec;
+                if (sec >= cap) {
+                    add_s = cap;
+                    s_read_page_secs = MP_READ_PAGE_MAX_S;
+                    s_read_rem_ms = 0;
+                } else {
+                    s_read_page_secs = (uint16_t)(s_read_page_secs + sec);
+                    s_read_rem_ms = rem;
+                }
+                if (add_s > 0) {
+                    stats_add_sat(&mp_stats.read_secs, add_s);
+                    s_stats_dirty = 1;
+                }
+            } else {
+                s_read_rem_ms = 0;
+            }
+        } else {
+            s_read_ts_ms = now;
+            s_read_tracking = 1;
         }
-        s_read_ts_ms = now;
-        s_read_tracking = 1;
         if (s_stats_dirty &&
-            (uint32_t)(now - s_stats_last_save_ms) >= 60000u) {
+            (int32_t)(now - s_stats_last_save_ms) >= 60000) {
             flush_stats();
         }
     } else {
         s_read_tracking = 0;
         s_read_rem_ms = 0;
     }
+}
+
+static void read_time_pause(uint32_t now)
+{
+    read_time_flush(now);
+    s_read_tracking = 0;
+    s_read_rem_ms = 0;
+}
+
+static void reset_read_stats(uint32_t now)
+{
+    mp_stats_defaults();
+    s_read_tracking = 0;
+    s_read_rem_ms = 0;
+    s_read_page_secs = 0;
+    s_read_ts_ms = now;
+    s_stats_dirty = 1;
+    if (mp_app_state.storage_ok) {
+        flush_stats();
+    }
+    page_commit();
 }
 
 void mp_app_flush_progress(void)
@@ -1454,13 +1558,17 @@ static void go_screen(uint8_t screen, uint8_t force_full)
     }
     bl_popup_discard_silent();
     uint32_t now = now_ms();
-    if (mp_app_state.screen == MP_SCREEN_READ && screen != MP_SCREEN_READ) {
+    uint8_t prev_screen = mp_app_state.screen;
+    if (prev_screen == MP_SCREEN_READ && screen != MP_SCREEN_READ) {
         read_time_flush(now);
     }
     mp_app_state.pending_ok = 0;      /* 任何切屏都取消待发的 OK 单击（§2.3） */
     mp_app_state.charge_popup = 0;
     mp_app_state.charge_popup_until_ms = 0;
     mp_app_state.screen = screen;
+    if (screen == MP_SCREEN_READ && prev_screen != MP_SCREEN_READ) {
+        read_page_window_reset();
+    }
     read_time_flush(now);
     mark_dirty();
     scene_commit(force_full);
@@ -1472,6 +1580,7 @@ static void close_book(void)
     mp_app_flush_progress();
     s_read_tracking = 0;
     s_read_rem_ms = 0;
+    s_read_page_secs = 0;
     mp_app_state.book_open = 0;
     mp_page_hist_reset();
     memset(&mp_app_state.page, 0, sizeof(mp_app_state.page));
@@ -1511,6 +1620,16 @@ static bool wall_time_get(uint32_t *unix_s, uint32_t *msec)
         *msec = (uint32_t)(us / 1000L);
     }
     return true;
+}
+
+/* 原子设置系统墙钟：先以硬件 RTC 对齐 s_microseconds_offset，再写入 boot_time，
+ * 保证运行态读取与深睡硬件基准一致，绝不在 settimeofday 后重复调用
+ * esp_sync_timekeeping_timers() 引入漂移跳变。 */
+static void wall_time_set(uint32_t unix_s)
+{
+    struct timeval tv = {.tv_sec = (time_t)unix_s, .tv_usec = 0};
+    esp_set_time_from_rtc();
+    (void)settimeofday(&tv, NULL);
 }
 
 /* 按 Unix 秒更新年月日星期与时分显示字段，有变化返回 1。 */
@@ -1735,7 +1854,8 @@ static void read_next(void)
     }
     uint32_t now = now_ms();
     read_time_flush(now);
-    mp_stats.read_chars += page_chars;
+    read_page_window_reset();
+    stats_add_sat(&mp_stats.read_chars, page_chars);
     s_stats_dirty = 1;
     mark_pos_dirty(now);
     page_commit();
@@ -1759,6 +1879,7 @@ static void read_prev(void)
     }
     uint32_t now = now_ms();
     read_time_flush(now);
+    read_page_window_reset();
     mark_pos_dirty(now);
     page_commit();
 }
@@ -2167,6 +2288,7 @@ static void lock_enter(void)
     mp_app_state.screen = MP_SCREEN_LOCK;
     s_read_tracking = 0;
     s_read_rem_ms = 0;
+    s_read_page_secs = 0;
     mark_dirty();
     scene_commit(1);                  /* 锁屏一律场景全刷（§1.5.6 / §5.2） */
 }
@@ -2215,7 +2337,16 @@ static void unlock(uint32_t now)
         scene_commit(0);
     }
     mp_app_state.locked_from_read = 0;
+    {
+        uint32_t cur = now_ms();
+        if ((int32_t)(cur - now) > 0) {
+            now = cur;
+        }
+    }
     mp_app_state.last_input_ms = now;
+    if (mp_app_state.screen == MP_SCREEN_READ) {
+        read_page_window_reset();
+    }
     read_time_flush(now);
 }
 
@@ -2436,6 +2567,8 @@ static void bl_popup_open(void)
     if (!mp_app_state.has_backlight) {
         return;
     }
+    uint32_t now = now_ms();
+    read_time_pause(now);
     uint8_t lv = mp_settings.backlight_level % MP_BACKLIGHT_LEVEL_COUNT;
     mp_app_state.bl_saved_level = lv;
     mp_app_state.bl_edit_level = lv;
@@ -2454,6 +2587,7 @@ static void bl_popup_confirm(void)
     (void)mp_settings_save();
     mp_app_state.bl_popup = 0;
     mp_app_state.pending_ok = 0;
+    read_time_flush(now_ms());
     page_commit();
 }
 
@@ -2464,6 +2598,7 @@ static void bl_popup_cancel(void)
     (void)mp_backlight_set(saved);
     mp_app_state.bl_popup = 0;
     mp_app_state.pending_ok = 0;
+    read_time_flush(now_ms());
     page_commit();
 }
 
@@ -2564,6 +2699,9 @@ static void settings_activate(void)
         break;
     case SET_ITEM_TIME:
         enter_time_set();
+        break;
+    case SET_ITEM_READ_STATS:
+        go_screen(MP_SCREEN_READ_STATS, 0);
         break;
     case SET_ITEM_ABOUT:
         go_screen(MP_SCREEN_ABOUT, 0);
@@ -2672,6 +2810,8 @@ static void ok_single_action(uint32_t now)
     case MP_SCREEN_BACKLIGHT:
         bl_page_confirm();
         break;
+    case MP_SCREEN_READ_STATS:
+        break;
     case MP_SCREEN_DELETE:
     case MP_SCREEN_TIME_DONE:
     case MP_SCREEN_LOW_BATT:
@@ -2734,6 +2874,10 @@ static void on_ok_long(uint32_t now)
     }
     if (mp_app_state.screen == MP_SCREEN_DELETE) {
         delete_commit();              /* 确认页：长按 OK 才真正删除 */
+        return;
+    }
+    if (mp_app_state.screen == MP_SCREEN_READ_STATS) {
+        reset_read_stats(now);        /* 统计页：长按 ○ 重置阅读统计，不触发锁屏 */
         return;
     }
     if (mp_app_state.screen == MP_SCREEN_TIME_SET ||
@@ -2842,11 +2986,11 @@ static void on_click(uint8_t key, uint32_t now)
     case MP_SCREEN_JUMP:
         if (key == MP_KEY_LEFT) {
             mp_app_state.jump_pct =
-                (uint8_t)(mp_app_state.jump_pct >= 5 ? mp_app_state.jump_pct - 5 : 0);
+                (uint8_t)(mp_app_state.jump_pct >= 1 ? mp_app_state.jump_pct - 1 : 0);
             page_commit();
         } else if (key == MP_KEY_RIGHT) {
             mp_app_state.jump_pct =
-                (uint8_t)(mp_app_state.jump_pct <= 95 ? mp_app_state.jump_pct + 5 : 100);
+                (uint8_t)(mp_app_state.jump_pct <= 99 ? mp_app_state.jump_pct + 1 : 100);
             page_commit();
         } else if (key == MP_KEY_CANCEL) {
             go_screen(MP_SCREEN_BOOK_INFO, 0);
@@ -2870,6 +3014,14 @@ static void on_click(uint8_t key, uint32_t now)
             bl_step(1);
         } else if (key == MP_KEY_CANCEL) {
             bl_page_cancel();
+        } else if (key == MP_KEY_MENU) {
+            manual_full();
+        }
+        break;
+
+    case MP_SCREEN_READ_STATS:
+        if (key == MP_KEY_CANCEL) {
+            go_screen(MP_SCREEN_SETTINGS, 0);
         } else if (key == MP_KEY_MENU) {
             manual_full();
         }
@@ -3018,6 +3170,14 @@ static void on_long(uint8_t key, uint32_t now)
     case MP_SCREEN_BACKLIGHT:
         if (key == MP_KEY_CANCEL) {
             bl_page_cancel();
+        }
+        break;
+
+    case MP_SCREEN_READ_STATS:
+        if (key == MP_KEY_CANCEL) {
+            go_screen(MP_SCREEN_SETTINGS, 0);
+        } else if (key == MP_KEY_MENU) {
+            bl_popup_open();
         }
         break;
 
@@ -3847,13 +4007,12 @@ static void apply_time(uint32_t unix_s, uint16_t year, uint8_t month, uint8_t da
     mp_app_state.min = (uint8_t)((unix_s / 60u) % 60u);
     s_day_index = unix_s / 86400u;
 
-    /* 同步写入系统 RTC 并立即锚定硬件计数器，保证跨轻/深睡连续走时。 */
-    struct timeval tv = {.tv_sec = (time_t)unix_s, .tv_usec = 0};
-    (void)settimeofday(&tv, NULL);
-    esp_sync_timekeeping_timers();
+    /* 原子写入系统 POSIX RTC 与 boot_time，杜绝运行态与进深睡重复同步产生漂移跳变。 */
+    wall_time_set(unix_s);
     s_rtc.magic = MP_RTC_MAGIC;
     s_rtc.time_synced = 1;
     s_rtc.clock_calibrated = 1;
+    s_rtc.no_xtal32k = s_no_xtal32k;
     clock_snapshot_save(true);
 
     if (mp_app_state.screen == MP_SCREEN_CLOCK) {
@@ -3944,6 +4103,13 @@ static void ble_ota_info(void)
             memcpy(&buf[pos], info.project, plen);
             pos += (uint16_t)plen;
         }
+        /* 向后兼容追加 6 B 暂存区诊断块（旧版 App 读完 project 即止，不受影响）。 */
+        if (pos + 6u <= max_payload && pos + 6u <= sizeof(buf)) {
+            buf[pos++] = info.stage_reason;
+            buf[pos++] = info.flash_mb;
+            memcpy(&buf[pos], info.stage_head, 4u);
+            pos += 4u;
+        }
     }
     (void)mp_ble_notify(buf, pos);
 }
@@ -3985,6 +4151,8 @@ static void ble_ota_begin(const mp_ble_req_t *req)
     s_up_notified = 0;
     s_up_chars = 0;
     s_up_gbk_lead = 0;
+    s_ota_seq_last_written = 0;
+    s_ota_seq_last_ms = 0;
     mp_app_state.uploading = 1;
     mp_app_state.last_pkt_ms = now_ms();
     upload_pm_acquire();
@@ -3995,7 +4163,7 @@ static void ble_ota_begin(const mp_ble_req_t *req)
     if (chunk_max > (uint16_t)(MP_BLE_DATA_MAX - 3u)) {
         chunk_max = (uint16_t)(MP_BLE_DATA_MAX - 3u);
     }
-    const uint16_t window_bytes = 4096u;
+    const uint16_t window_bytes = 8192u;
     uint8_t rsp[6] = {
         MP_OP_OTA_BEGIN,
         MP_ST_OK,
@@ -4025,7 +4193,21 @@ static void ble_ota_data(const mp_ble_req_t *req)
     uint32_t written = s_up_written;
     uint8_t st = mp_ota_write(off, d + 3, n, &written);
     s_up_written = written;
-    mp_app_state.last_pkt_ms = now_ms();
+    uint32_t now = now_ms();
+    mp_app_state.last_pkt_ms = now;
+
+    if (st == MP_ST_OTA_SEQ) {
+        /* 对同水位的连续错序重传只回 1 条 ST_SEQ（150 ms 节流），防止手机端连续回退雪崩。 */
+        if (s_ota_seq_last_ms != 0u &&
+            s_ota_seq_last_written == written &&
+            (uint32_t)(now - s_ota_seq_last_ms) < 150u) {
+            return;
+        }
+        s_ota_seq_last_written = written;
+        s_ota_seq_last_ms = now ? now : 1u;
+        notify_ota_progress(MP_ST_OTA_SEQ, written);
+        return;
+    }
 
     if (st != MP_ST_OK) {
         notify_ota_progress(st, written);
@@ -4035,10 +4217,14 @@ static void ble_ota_data(const mp_ble_req_t *req)
         return;
     }
 
-    /* 每跨过 1 KiB、收到重复旧包或到达最后一字节时回报最新高水位。 */
+    if (written > prev_written) {
+        s_ota_seq_last_ms = 0u;
+    }
+
+    /* 每跨过 2 KiB、收到重复旧包或到达最后一字节时回报最新高水位。 */
     bool dup_pkt = (written == prev_written);
     if (dup_pkt || written == s_up_total ||
-        (written / 1024u) > (s_up_notified / 1024u)) {
+        (written / 2048u) > (s_up_notified / 2048u)) {
         s_up_notified = written;
         notify_ota_progress(MP_ST_OK, written);
     }
@@ -4069,6 +4255,7 @@ static void ble_ota_end(void)
         mp_backlight_suspend();
     }
     storage_unmount();
+    /* OTA 走纯 IRAM 硬重启，不经过 esp_deep_sleep_start()，须在此单次锚定活跃期走时至硬件 RTC。 */
     esp_sync_timekeeping_timers();
     vTaskDelay(pdMS_TO_TICKS(50));
 
@@ -4370,9 +4557,9 @@ static void __attribute__((noreturn)) low_batt_shutdown(void)
     sleep_hold_power_pins();
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    /* 进深睡前把当前高精度时间锚定进 RTC 计时器，保证深睡不断走时。 */
-    esp_sync_timekeeping_timers();
-
+    /* 更新 no_xtal32k 跨深睡状态并直接进入深睡；esp_deep_sleep_start() 内部会自动单次锚定 RTC。 */
+    s_rtc.magic = MP_RTC_MAGIC;
+    s_rtc.no_xtal32k = s_no_xtal32k;
     enter_ext1_deep_sleep((1ULL << BOARD_CHARGE_DET_GPIO) |
                           (1ULL << BOARD_KEY_OK_GPIO));
 }
@@ -4476,18 +4663,27 @@ static uint8_t lock_deep_sleep_due(uint32_t now)
 }
 
 /* 锁屏后无蓝牙时进入超低功耗 deep sleep：完整保存状态与引脚锁存，保留电子纸画面。 */
-static void __attribute__((noreturn)) lock_deep_sleep_enter(void)
+static void lock_deep_sleep_enter(void)
 {
     read_time_flush(now_ms());
     mp_app_flush_progress();
     clock_snapshot_save(false);
+
+    if (gpio_get_level(BOARD_KEY_OK_GPIO) == 0 ||
+        (input_mask() & (1u << BOARD_KEY_OK_GPIO)) != 0u) {
+        /* 落盘期间用户已按下确认键：立即放弃本次深睡，留在浅锁屏响应解锁。 */
+        mp_app_state.lock_enter_ms = now_ms();
+        mp_app_state.ble_off_ms = 0;
+        ESP_LOGI(TAG, "abort deep sleep: key held");
+        return;
+    }
 
     s_rtc.magic = MP_RTC_MAGIC;
     s_rtc.deep_locked = 1;
     s_rtc.locked_from_read = mp_app_state.locked_from_read;
     s_rtc.book_idx = mp_app_state.book_idx;
     s_rtc.has_backlight = mp_app_state.has_backlight;
-    s_rtc.backlight_level = mp_settings.backlight_level;
+    s_rtc.no_xtal32k = s_no_xtal32k;
     s_rtc.char_pos = mp_app_state.char_pos;
 
     mp_ble_shutdown();
@@ -4506,12 +4702,10 @@ static void __attribute__((noreturn)) lock_deep_sleep_enter(void)
     }
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    /* 进深睡前同步活跃期高精度时钟到硬件 RTC，消除唤醒跨小时/跨天走时偏移。 */
-    esp_sync_timekeeping_timers();
-
     uint64_t wake_mask = sleep_lock_wake_mask();
     ESP_LOGI(TAG, "enter lock deep sleep (wake_mask=0x%llx)",
              (unsigned long long)wake_mask);
+    /* esp_deep_sleep_start() 内部会自动单次锚定活跃期走时至硬件 RTC，此处禁止重复调用同步。 */
     enter_ext1_deep_sleep(wake_mask);
 }
 
@@ -4544,6 +4738,7 @@ static void poll_charging(uint32_t now)
         if (!mp_app_state.uploading && !mp_app_state.debug_mode &&
             mp_app_state.screen != MP_SCREEN_LOW_BATT) {
             if (!mp_app_state.bl_popup) {
+                read_time_pause(now);
                 mp_app_state.charge_popup = 1;
                 uint32_t until = now + MP_CHARGE_POPUP_MS;
                 mp_app_state.charge_popup_until_ms = until ? until : 1u;
@@ -4555,6 +4750,9 @@ static void poll_charging(uint32_t now)
         uint8_t had_popup = mp_app_state.charge_popup;
         mp_app_state.charge_popup = 0;
         mp_app_state.charge_popup_until_ms = 0;
+        if (had_popup) {
+            read_time_flush(now);
+        }
         if (!mp_app_state.uploading && !mp_app_state.debug_mode &&
             mp_app_state.screen != MP_SCREEN_LOW_BATT &&
             (mp_app_state.screen != MP_SCREEN_LOCK || had_popup)) {
@@ -4619,6 +4817,13 @@ void mp_app_tick(uint32_t now)
         go_screen(MP_SCREEN_SETTINGS, 0);
     }
 
+    /* poll_pending_ok() 等回调内读 SD/排版可能已推进了 s_read_ts_ms，刷新快照避免回绕。 */
+    {
+        uint32_t cur = now_ms();
+        if ((int32_t)(cur - now) > 0) {
+            now = cur;
+        }
+    }
     read_time_flush(now);
 
     if (mp_app_state.debug_mode && (int32_t)(now - mp_app_state.debug_until_ms) >= 0) {
@@ -4688,7 +4893,7 @@ void mp_app_tick(uint32_t now)
     }
 
     if (mp_app_state.pos_dirty &&
-        (uint32_t)(now - mp_app_state.pos_dirty_ms) >= MP_POS_FLUSH_MS) {
+        (int32_t)(now - mp_app_state.pos_dirty_ms) >= (int32_t)MP_POS_FLUSH_MS) {
         mp_app_flush_progress();      /* §6.4 时机 4：空闲 2 s */
     }
 
@@ -4732,6 +4937,7 @@ void mp_app_boot(void)
     s_stats_dirty = 0;
     s_read_ts_ms = 0;
     s_read_rem_ms = 0;
+    s_read_page_secs = 0;
     s_read_tracking = 0;
     s_toc_win_valid = 0;
     s_toc_win_n = 0;
@@ -4799,6 +5005,7 @@ void mp_app_boot(void)
         mp_app_state.time_base_unix = ux;
         /* 保留亚秒毫秒偏移，避免深睡唤醒后整分钟边沿漂移。 */
         mp_app_state.time_base_ms = (boot_now >= ms) ? (boot_now - ms) : 0u;
+        s_rtc.no_xtal32k = s_no_xtal32k;
         if (s_rtc.clock_calibrated) {
             s_clock_saved_unix = ux;
         }
@@ -4815,12 +5022,11 @@ void mp_app_boot(void)
         (void)wall_time_sync_fields(init_ux);
         mp_app_state.time_base_unix = init_ux;
         mp_app_state.time_base_ms = boot_now;
-        struct timeval tv = {.tv_sec = (time_t)init_ux, .tv_usec = 0};
-        (void)settimeofday(&tv, NULL);
-        esp_sync_timekeeping_timers();
+        wall_time_set(init_ux);
         s_rtc.magic = MP_RTC_MAGIC;
         s_rtc.time_synced = 1;
         s_rtc.clock_calibrated = restored_from_sd;
+        s_rtc.no_xtal32k = s_no_xtal32k;
         s_clock_saved_unix = restored_from_sd ? init_ux : 0u;
     }
 
@@ -4880,9 +5086,6 @@ void mp_app_boot(void)
         }
     }
 
-    (void)mp_backlight_init(mp_settings.backlight_level);
-    mp_app_state.has_backlight = mp_backlight_supported() ? 1u : 0u;
-
     rescan_books();
     if (!ok) {
         s_error_kind = ERR_STORAGE;
@@ -4891,7 +5094,8 @@ void mp_app_boot(void)
         s_woke_unlock = 0;
         if (s_rtc.magic == MP_RTC_MAGIC && s_rtc.locked_from_read &&
             book_open_slot(s_rtc.book_idx) == 0) {
-            if (s_rtc.char_pos < mp_app_state.book_len) {
+            if (s_rtc.char_pos < mp_app_state.book_len &&
+                s_rtc.char_pos != mp_app_state.char_pos) {
                 mp_app_state.char_pos = s_rtc.char_pos;
                 if (measure_page(mp_app_state.char_pos) != 0) {
                     mp_app_state.char_pos = 0;
@@ -4917,13 +5121,18 @@ void mp_app_boot(void)
     s_stats_last_save_ms = ready_now;
     read_time_flush(ready_now);
 
+    /* 第一帧优先投递给 display 任务：紧接着在墨水屏 1.3 s 物理全刷期间并行初始化背光（§10.2）。 */
+    mark_dirty();
+    scene_commit(1);
+
+    bool rtc_had_bl = (s_rtc.magic == MP_RTC_MAGIC && s_rtc.has_backlight != 0u);
+    mp_backlight_hint_present(rtc_had_bl);
+    (void)mp_backlight_init(mp_settings.backlight_level);
+    mp_app_state.has_backlight = (mp_backlight_supported() || rtc_had_bl) ? 1u : 0u;
+
     ESP_LOGI(TAG, "boot: books=%u storage=%u backlight=%u",
              (unsigned)s_done_n, (unsigned)ok,
              (unsigned)mp_app_state.has_backlight);
-
-    /* 第一帧：先 AUTO 出帧再补全刷（§10.2）。 */
-    mark_dirty();
-    scene_commit(1);
 }
 
 static void min_wait_until(uint32_t *best, uint32_t now, uint32_t deadline)

@@ -46,7 +46,8 @@ static const char *TAG = ST_TAG;
 #define ST_SD_TRY_COUNT 3
 #define ST_SD_TRY_GAP_MS 500
 #define ST_SD_PWR_OFF_MS 80     /* 重试上电前断电放电时间 */
-#define ST_SD_PWR_ON_MS 80      /* 拉低上电后等待稳压与控制器复位时间 */
+#define ST_SD_PWR_ON_MS 80      /* 重试轮次拉低上电后等待稳压与控制器复位时间 */
+#define ST_SD_PWR_ON_FAST_MS 40 /* 深睡首次上电等待稳压与控制器复位时间 */
 #define ST_SD_MAX_FILES 8       /* 书 + 进度 + 书签 + .part + opendir 余量 */
 
 /* ---- SD 电源时序(电平与引脚锁存已由原厂反汇编确认)------------------
@@ -213,11 +214,11 @@ static void sd_power_off(void)
 }
 
 /* 先彻底下电放电复位，再拉低上电并立即锁存 GPIO34 防止轻睡期间掉电；
- * 深睡首试前芯片供电本已切断，可跳过多余的 80 ms 放电等待以缩短唤醒延迟。 */
-static void sd_power_cycle_on(bool skip_off_delay)
+ * 深睡首试前芯片供电本已切断，可跳过 80 ms 放电并缩短上电稳压等待以加快唤醒。 */
+static void sd_power_cycle_on(bool fast_wake)
 {
     sd_power_off();
-    if (!skip_off_delay) {
+    if (!fast_wake) {
         vTaskDelay(pdMS_TO_TICKS(ST_SD_PWR_OFF_MS));
     }
 
@@ -225,7 +226,7 @@ static void sd_power_cycle_on(bool skip_off_delay)
         (void)gpio_set_level(BOARD_SD_PWR_GPIO, ST_SD_PWR_KEEP_LEVEL);
         (void)gpio_hold_en(BOARD_SD_PWR_GPIO);
     }
-    vTaskDelay(pdMS_TO_TICKS(ST_SD_PWR_ON_MS));
+    vTaskDelay(pdMS_TO_TICKS(fast_wake ? ST_SD_PWR_ON_FAST_MS : ST_SD_PWR_ON_MS));
 }
 
 /* ------------------------------------------------------------------ */
@@ -325,12 +326,14 @@ int storage_init(void)
             s_sd_ok = true;
             st_sd_set_error("ok");
             ESP_LOGI(TAG, "SD mounted: %d-bit, slot %d", BOARD_SD_WIDTH, SDMMC_HOST_SLOT_1);
-            sd_ensure_dirs();
-            int rc = storage_rescan();   /* 先建书目缓存,便于 BOOT 直接 storage_list */
-            if (rc != ST_OK || !st_sd_is_ok()) {
-                st_sd_fail("initial book scan failed");
-                sd_pm_release();
-                return ST_ERR_NO_SD;
+            if (!deep_wake) {
+                sd_ensure_dirs();
+                int rc = storage_rescan();   /* 冷启动建目录与旧书库缓存；深睡唤醒直接跳过 */
+                if (rc != ST_OK || !st_sd_is_ok()) {
+                    st_sd_fail("initial book scan failed");
+                    sd_pm_release();
+                    return ST_ERR_NO_SD;
+                }
             }
             sd_pm_release();
             return ST_OK;

@@ -172,6 +172,7 @@ typedef enum {
     MP_SCREEN_NO_LOCK_IMG,/* 未上传锁屏图提示页 */
     MP_SCREEN_BACKLIGHT,  /* 背光设置页（4 档滑条 + 快捷手势说明） */
     MP_SCREEN_LOW_BATT,   /* 电池空自动关机提示页（无状态栏/底栏） */
+    MP_SCREEN_READ_STATS, /* 阅读统计页（累计阅读分钟与字数，支持长按重置） */
     MP_SCREEN_COUNT
 } mp_screen_t;
 
@@ -323,6 +324,7 @@ void mp_ui_backlight(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_backlight_popup(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_charge_popup(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_low_batt(uint8_t *fb);
+void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st);
 
 /* ------------------------------------------------------------------ *
  * 文本工具

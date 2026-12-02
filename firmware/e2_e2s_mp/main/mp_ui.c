@@ -1727,8 +1727,8 @@ static void format_stat_num(uint32_t v, char *num, size_t cap,
     }
 }
 
-static void lock_stat_col(uint8_t *fb, int cx, const char *num_str,
-                          const char *suffix_utf8, const char *label_utf8)
+static void stat_col_at(uint8_t *fb, int cx, int base_y, const char *num_str,
+                        const char *suffix_utf8, const char *label_utf8)
 {
     int nw = mp_gfx_width(&Inter_Num_26, num_str);
     int sw = suffix_utf8 ? mp_ui_text_w(suffix_utf8) : 0;
@@ -1736,15 +1736,21 @@ static void lock_stat_col(uint8_t *fb, int cx, const char *num_str,
     int total = nw + gap + sw;
     int vx = cx - total / 2;
 
-    /* 26 px 中号数字与 16 px 中文单位底缘齐平于 y=62。 */
-    mp_gfx_text(fb, &Inter_Num_26, ui_max(vx, 2), 63, num_str);
+    /* 26 px 中号数字与 16 px 中文单位底缘齐平。 */
+    mp_gfx_text(fb, &Inter_Num_26, ui_max(vx, 2), base_y, num_str);
     if (suffix_utf8) {
-        mp_ui_text(fb, ui_max(vx, 2) + nw + gap, 47, suffix_utf8, sw);
+        mp_ui_text(fb, ui_max(vx, 2) + nw + gap, base_y - 16, suffix_utf8, sw);
     }
 
     int lw = mp_ui_text_w(label_utf8);
     int lx = cx - lw / 2;
-    mp_ui_text(fb, ui_max(lx, 2), 70, label_utf8, lw);
+    mp_ui_text(fb, ui_max(lx, 2), base_y + 7, label_utf8, lw);
+}
+
+static void lock_stat_col(uint8_t *fb, int cx, const char *num_str,
+                          const char *suffix_utf8, const char *label_utf8)
+{
+    stat_col_at(fb, cx, 63, num_str, suffix_utf8, label_utf8);
 }
 
 static void lock_stats_screen(uint8_t *fb, const mp_ui_state_t *st)
@@ -1795,6 +1801,28 @@ void mp_ui_lock(uint8_t *fb, const mp_ui_state_t *st)
     }
 
     lock_stats_screen(fb, st);
+}
+
+void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st)
+{
+    if (!fb || !st) {
+        return;
+    }
+
+    /* 内容区（y=19..103）居中绘中轴竖点线，双栏与锁屏阅读数据风格保持统一。 */
+    for (int y = 38; y <= 86; y += 3) {
+        gfx_px(fb, 125, y, 1);
+    }
+
+    char num_mins[16];
+    char num_chars[16];
+    const char *suf_mins = NULL;
+    const char *suf_chars = NULL;
+    format_stat_num(st->read_mins, num_mins, sizeof num_mins, &suf_mins);
+    format_stat_num(st->read_chars, num_chars, sizeof num_chars, &suf_chars);
+
+    stat_col_at(fb, 66, 62, num_mins, suf_mins, TXT_READ_MINS);
+    stat_col_at(fb, 184, 62, num_chars, suf_chars, TXT_READ_CHARS);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1942,6 +1970,9 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
         break;
     case MP_SCREEN_BACKLIGHT:
         mp_ui_backlight(fb, st);
+        break;
+    case MP_SCREEN_READ_STATS:
+        mp_ui_read_stats(fb, st);
         break;
     case MP_SCREEN_EMPTY:
     case MP_SCREEN_TOC_EMPTY:

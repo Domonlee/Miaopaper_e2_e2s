@@ -36,6 +36,7 @@
 
 #include "mp_app.h"
 #include "mp_ble.h"
+#include "mp_clock_hw.h"
 #include "mp_store.h"
 
 static const char *TAG = "main";
@@ -60,9 +61,28 @@ static void boot_par_task(void *arg)
 /* PORT_SPEC §10.2 spells the last step "mp_app_boot(); mp_app_run()";
  * mp_app.h exposes exactly those two (there is no mp_app_start symbol), so
  * the start step is this wrapper rather than a new public API. */
-static void mp_app_start(void)
+static void mp_app_start(bool known_no_xtal)
 {
-    mp_app_boot();  /* catalog view, first frame (scene_commit), display_set_gc() */
+    mp_app_boot();  /* 立即投递首帧（scene_commit）启动物理全刷，并探测背光 */
+
+    /* 利用墨水屏首帧物理全刷并行窗口完成慢时钟锁定与按需蓝牙启栈，不阻塞出字延迟。 */
+    bool has_xtal32k = mp_clock_hw_finalize_slow_clk(known_no_xtal);
+    mp_app_set_no_xtal32k(!has_xtal32k);
+
+    if (mp_settings.ble_enabled) {
+        int rc = mp_ble_start();
+        if (rc != 0) {
+            ESP_LOGE(TAG, "mp_ble_start: %d (continuing without BLE)", rc);
+        } else {
+            const power_status_t *p = power_get();
+            if (p != NULL && p->valid) {
+                mp_ble_publish_battery(p->percent, p->mv);
+            }
+        }
+    } else {
+        ESP_LOGI(TAG, "ble disabled by settings; radio stays off");
+    }
+
 #ifdef CONFIG_PM_ENABLE
     /* 冷启动全外设初始化与首帧提交完成、进入主循环前再开启 DFS 与自动轻睡，防止唤醒按键期撞上 REJECT 风暴。 */
     esp_pm_config_t pm_cfg = {
@@ -82,6 +102,12 @@ void app_main(void)
 {
     /* 外设初始化前优先判断深睡唤醒长按防误触，短按误触立刻原样继续深睡。 */
     mp_app_early_wake_check();
+
+    /* 仅在未知硬件是否焊装 32.768 kHz 晶振时预使能起振；已知无晶振板卡跨深睡跳过等待。 */
+    bool known_no_xtal = mp_app_known_no_xtal32k();
+    if (!known_no_xtal) {
+        mp_clock_hw_kick_xtal32k();
+    }
 
     /* 仅输出镜像头版本与构建日期，不输出任何设备身份信息（PORT_SPEC §0.2）。 */
     const esp_app_desc_t *app = esp_app_get_description();
@@ -160,20 +186,10 @@ void app_main(void)
         ESP_LOGE(TAG, "input_init: %d (continuing; keys unavailable)", rc);
     }
 
-    /* 6) BLE — 按设置按需启动，关闭状态不上电初始化射频。 */
-    if (mp_settings.ble_enabled) {
-        rc = mp_ble_start();
-        if (rc != 0) {
-            ESP_LOGE(TAG, "mp_ble_start: %d (continuing without BLE)", rc);
-        }
-    } else {
-        ESP_LOGI(TAG, "ble disabled by settings; radio stays off");
-    }
-
     ESP_LOGI(TAG, "init done: storage=%u display=%u free_heap=%u",
              (unsigned)storage_ok, display_ok ? 1u : 0u,
              (unsigned)esp_get_free_heap_size());
     ESP_LOGI(TAG, "failures above are non-fatal (PORT_SPEC §0.2)");
 
-    mp_app_start();
+    mp_app_start(known_no_xtal);
 }

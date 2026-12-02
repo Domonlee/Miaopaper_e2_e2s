@@ -75,10 +75,11 @@ extern const uint8_t mp_keycap_bits[MP_HINT_KEY_COUNT][MP_KEYCAP_H * 2];
  *   LOCK     : 空（锁图不叠字；兜底页的"长按[○]解锁"由 mp_ui_lock 自己画）
  *   EMPTY    : [○]刷新  [×]返回
  *   ERROR    : [○]重试  [×]返回
- *   BACKLIGHT: [◀][▶]调整  [○]确定  [×]取消
- *   RESTORE  : 长按[○]恢复  [×]取消
+ *   BACKLIGHT  : [◀][▶]调整  [○]确定  [×]取消
+ *   RESTORE    : 长按[○]恢复  [×]取消
+ *   READ_STATS : 长按[○]重置  [×]返回
  *   NO_LOCK_IMG: [×]返回
- *   LOW_BATT : 空（整屏提示）
+ *   LOW_BATT   : 空（整屏提示）
  * 返回值 = 组数（0..MP_HINT_MAX）。 */
 uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out);
 

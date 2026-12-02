@@ -137,6 +137,7 @@ static const char TXT_ADJUST[] = "调整";
 static const char TXT_NEXT[] = "下一步";
 static const char TXT_JUMP[] = "跳转";
 static const char TXT_DELETE[] = "删除";
+static const char TXT_RESET[] = "重置";
 
 /* ------------------------------------------------------------------ *
  * 逐屏表（PORT_SPEC §2.5 冻结）
@@ -213,6 +214,12 @@ static const mp_hint_item_t HINT_RESTORE[] = {
     {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_CANCEL},
 };
 
+/* 阅读统计页：长按 ○ 重置数据，× 返回设置页。 */
+static const mp_hint_item_t HINT_READ_STATS[2] = {
+    {1, {MP_HINT_OK, MP_HINT_OK}, TXT_HOLD, TXT_RESET},
+    {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_BACK},
+};
+
 static void set_items(mp_hint_set_t *out, const mp_hint_item_t *items,
                       uint8_t n)
 {
@@ -273,6 +280,9 @@ uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out)
         break;
     case MP_SCREEN_BACKLIGHT:
         set_items(out, HINT_BACKLIGHT, 3);
+        break;
+    case MP_SCREEN_READ_STATS:
+        set_items(out, HINT_READ_STATS, 2);
         break;
     case MP_SCREEN_READ:      /* 底栏位置被 5 行正文 + 2 px 进度条占满 */
     case MP_SCREEN_TIME_DONE: /* 过渡页不叠提示 */

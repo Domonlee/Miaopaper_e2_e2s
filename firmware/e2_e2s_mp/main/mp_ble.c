@@ -41,6 +41,17 @@
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
+#if CONFIG_IDF_TARGET_ESP32S3
+#include "esp_bt.h"
+#include "esp_phy_init.h"
+#include "esp_private/sleep_modem.h"
+
+/* ESP-IDF v6.1.1 在 esp_private/phy.h 中仅对 ESP32-C3 声明了 phy_init_flag()，
+ * 但 esp32s3/libphy.a 同样导出该符号。完全停栈释放 Modem 电源域后需用它清除
+ * phy_param[0x120] bit5，确保下次重开蓝牙时重建 RF 频点表。 */
+void phy_init_flag(void);
+#endif
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -50,6 +61,7 @@
 #include "host/ble_hs_mbuf.h"
 #include "host/ble_sm.h"
 #include "host/ble_uuid.h"
+#include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "os/os_mbuf.h"
@@ -74,9 +86,10 @@ static const char *TAG = "mp_ble";
 #define MP_BLE_OP_MIN MP_OP_BOOK_BEGIN /* 0x10：路由下界（ble.c:195） */
 #define MP_BLE_OP_MAX MP_OP_PC1_HIZ    /* 0x44：路由上界 */
 
-/* 连接参数：上传态 7.5–10 ms / latency 0；空闲连接态 50–75 ms / latency 4，兼顾响应与省电。 */
+/* 连接参数：上传态 7.5–15 ms（兼容 Android CONNECTION_PRIORITY_HIGH 11.25–15 ms）/ latency 0；
+ * 空闲连接态 50–75 ms / latency 4，兼顾响应与省电。 */
 #define MP_BLE_CONN_ITVL_MIN 6
-#define MP_BLE_CONN_ITVL_MAX 8
+#define MP_BLE_CONN_ITVL_MAX 12
 #define MP_BLE_IDLE_ITVL_MIN 40
 #define MP_BLE_IDLE_ITVL_MAX 60
 #define MP_BLE_IDLE_LATENCY 4
@@ -86,6 +99,10 @@ static const char *TAG = "mp_ble";
 #define MP_BLE_NOTIFY_PERIOD_MS 60000u /* §7.6：0x2A19/0x2A1F 值不变时每 60 s 一次 */
 #define MP_BLE_PARAM_RETRY_MS 3000u  /* 连接参数更新最多每 3 s 请求一次 */
 #define MP_BLE_MTU_GOOD 100          /* 低于它就在上传前再谈一次 MTU */
+#define MP_BLE_DLE_TX_OCTETS 251     /* BLE 4.2/5.0 最大链路层数据长度（避免 244 B ATT 包被拆成 10 片） */
+#define MP_BLE_DLE_TX_TIME_US 2120   /* 251 B 在 1M PHY 下完整空中包时间（2M PHY 下硬件自动缩短） */
+/* 原厂 1.3.739 app_ble.c (0x42017d1c) 在蓝牙启停前后拉高/拉低 GPIO3 并保持 10 ms 稳态。 */
+#define MP_BLE_CTRL_GPIO 3
 
 /* GAP Device Name 特征值 = "ESL"（app_att.c:58，照抄；web 不读它）。
  * 广播/扫描响应名是 mp_ble.h 的 MP_BLE_NAME（"MPP_E2S"）。 */
@@ -112,6 +129,9 @@ _Static_assert(sizeof(mp_ble_req_t) == 2u + MP_BLE_DATA_MAX,
  * ------------------------------------------------------------------ */
 static bool s_started;
 static bool s_stack_inited;
+#if CONFIG_IDF_TARGET_ESP32S3
+static bool s_phy_retention_pinned;
+#endif
 
 static QueueHandle_t s_req_q;         /* host 任务 -> app 任务（mp_ble_req_t） */
 static SemaphoreHandle_t s_adv_mtx;   /* 串行化 广播 start/stop/set_data */
@@ -119,9 +139,13 @@ static SemaphoreHandle_t s_host_exit_sem; /* 等待 NimBLE host 任务安全退�
 static SemaphoreHandle_t s_host_sync_sem; /* 等待 NimBLE host 完成同步与广播拉起 */
 
 #ifdef CONFIG_PM_ENABLE
-/* 蓝牙启停期间临时锁定 APB 高频并禁止自动轻睡，防止控制器/PHY 初始化中途降频。 */
-static esp_pm_lock_handle_t s_pm_apb_lock;
+/* 蓝牙启停关键期锁定 CPU 240 MHz 并禁止自动轻睡，保证首次 RF 校准与协议栈启停稳定。 */
+static esp_pm_lock_handle_t s_pm_cpu_lock;
 static esp_pm_lock_handle_t s_pm_ls_lock;
+/* 蓝牙开启运行期持续锁定 CPU 240 MHz 并禁止自动轻睡，关闭停栈后立即释放恢复阅读轻睡。 */
+static esp_pm_lock_handle_t s_pm_run_ls_lock;
+static esp_pm_lock_handle_t s_pm_run_cpu_lock;
+static bool s_pm_run_held;
 #endif
 
 /* GATT 值句柄（注册后由 NimBLE 填写） */
@@ -189,9 +213,9 @@ static int gap_event(struct ble_gap_event *event, void *arg);
 static void ble_pm_lock_acquire(void)
 {
 #ifdef CONFIG_PM_ENABLE
-    if (s_pm_apb_lock == NULL) {
-        (void)esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "mp_ble_apb",
-                                 &s_pm_apb_lock);
+    if (s_pm_cpu_lock == NULL) {
+        (void)esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "mp_ble_cpu",
+                                 &s_pm_cpu_lock);
     }
     if (s_pm_ls_lock == NULL) {
         (void)esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "mp_ble_ls",
@@ -200,8 +224,8 @@ static void ble_pm_lock_acquire(void)
     if (s_pm_ls_lock != NULL) {
         (void)esp_pm_lock_acquire(s_pm_ls_lock);
     }
-    if (s_pm_apb_lock != NULL) {
-        (void)esp_pm_lock_acquire(s_pm_apb_lock);
+    if (s_pm_cpu_lock != NULL) {
+        (void)esp_pm_lock_acquire(s_pm_cpu_lock);
     }
 #endif
 }
@@ -209,12 +233,75 @@ static void ble_pm_lock_acquire(void)
 static void ble_pm_lock_release(void)
 {
 #ifdef CONFIG_PM_ENABLE
-    if (s_pm_apb_lock != NULL) {
-        (void)esp_pm_lock_release(s_pm_apb_lock);
+    if (s_pm_cpu_lock != NULL) {
+        (void)esp_pm_lock_release(s_pm_cpu_lock);
     }
     if (s_pm_ls_lock != NULL) {
         (void)esp_pm_lock_release(s_pm_ls_lock);
     }
+#endif
+}
+
+/* 对齐原厂 1.3.739 app_ble.c (0x42017d1c)：开蓝牙前置高 GPIO3 并稳态 10 ms，关蓝牙后置低 10 ms。 */
+static void ble_hw_ctrl(bool on)
+{
+    const gpio_num_t pin = (gpio_num_t)MP_BLE_CTRL_GPIO;
+    (void)rtc_gpio_hold_dis(pin);
+    (void)rtc_gpio_deinit(pin);
+    (void)gpio_hold_dis(pin);
+    (void)gpio_reset_pin(pin);
+    (void)gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    (void)gpio_set_level(pin, on ? 1 : 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+}
+
+/* 蓝牙开启运行期持续持有禁轻睡与 CPU 240 MHz 锁，防止 DFS 降频或与 btLS 出现间隙。 */
+static void ble_run_ls_acquire(void)
+{
+#ifdef CONFIG_PM_ENABLE
+    if (s_pm_run_ls_lock == NULL) {
+        (void)esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "mp_ble_run",
+                                 &s_pm_run_ls_lock);
+    }
+    if (s_pm_run_cpu_lock == NULL) {
+        (void)esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "mp_ble_run_cpu",
+                                 &s_pm_run_cpu_lock);
+    }
+    if (!s_pm_run_held) {
+        if (s_pm_run_cpu_lock != NULL) {
+            (void)esp_pm_lock_acquire(s_pm_run_cpu_lock);
+        }
+        if (s_pm_run_ls_lock != NULL) {
+            (void)esp_pm_lock_acquire(s_pm_run_ls_lock);
+        }
+        s_pm_run_held = true;
+    }
+#endif
+}
+
+/* 停栈后立即释放运行期禁轻睡与 CPU 240 MHz 锁，恢复阅读与待机省电轻睡。 */
+static void ble_run_ls_release(void)
+{
+#ifdef CONFIG_PM_ENABLE
+    if (s_pm_run_held) {
+        if (s_pm_run_ls_lock != NULL) {
+            (void)esp_pm_lock_release(s_pm_run_ls_lock);
+        }
+        if (s_pm_run_cpu_lock != NULL) {
+            (void)esp_pm_lock_release(s_pm_run_cpu_lock);
+        }
+        s_pm_run_held = false;
+    }
+#endif
+}
+
+/* 显式固化广播与默认发射功率为 +9 dBm，防止二次重开蓝牙后功率回退。 */
+static void ble_apply_tx_power(void)
+{
+#if CONFIG_IDF_TARGET_ESP32S3
+    (void)esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P9);
+    (void)esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
+    (void)esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_CONN_HDL0, ESP_PWR_LVL_P9);
 #endif
 }
 
@@ -369,8 +456,10 @@ static void adv_maybe_refresh(bool force)
     if (s_adv_mtx == NULL) {
         return;
     }
-    if (!s_adv_on) {
-        /* 若本应广播但此前偶发启动失败，趁周期刷新自愈拉起。 */
+    bool active = s_stack_inited && s_synced && (ble_gap_adv_active() != 0);
+    s_adv_on = active;
+    if (!active) {
+        /* 若本应广播但底层广播未活跃，趁周期刷新自愈拉起。 */
         if (s_started && s_adv_wanted && s_synced && !s_connected) {
             adv_apply();
         }
@@ -380,13 +469,20 @@ static void adv_maybe_refresh(bool force)
         return;
     }
     int rc = adv_set_fields();
-    xSemaphoreGive(s_adv_mtx);
+    bool need_restart = false;
     if (rc != 0) {
-        ESP_LOGD(TAG, "adv refresh rc=%d", rc);
+        ESP_LOGW(TAG, "adv refresh set_fields rc=%d, restarting adv", rc);
+        (void)ble_gap_adv_stop();
+        s_adv_on = false;
+        need_restart = true;
+    }
+    xSemaphoreGive(s_adv_mtx);
+    if (need_restart && s_started && s_adv_wanted && s_synced && !s_connected) {
+        adv_apply();
     }
 }
 
-static void request_fast_params(void)
+static void request_fast_params(bool force)
 {
     if (!s_connected || s_conn == BLE_HS_CONN_HANDLE_NONE) {
         return;
@@ -396,12 +492,14 @@ static void request_fast_params(void)
     struct ble_gap_conn_desc d;
     if (ble_gap_conn_find(s_conn, &d) == 0 &&
         d.conn_itvl >= MP_BLE_CONN_ITVL_MIN &&
-        d.conn_itvl <= MP_BLE_CONN_ITVL_MAX) {
+        d.conn_itvl <= MP_BLE_CONN_ITVL_MAX &&
+        d.conn_latency == 0) {
         return;
     }
 
     uint32_t now = (uint32_t)rc_now_ms();
-    if (s_param_req_ms != 0 && (now - s_param_req_ms) < MP_BLE_PARAM_RETRY_MS) {
+    if (!force && s_param_req_ms != 0 &&
+        (now - s_param_req_ms) < MP_BLE_PARAM_RETRY_MS) {
         return;
     }
     s_param_req_ms = now;
@@ -416,6 +514,28 @@ static void request_fast_params(void)
     if (rc != 0) {
         ESP_LOGD(TAG, "conn param req rc=%d", rc);
     }
+}
+
+/* 主动协商 251 B 数据包扩展（DLE）与 2M PHY，突破 27 B 默认空中载荷瓶颈。 */
+static void request_high_throughput_link(void)
+{
+    if (!s_connected || s_conn == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    int dl_rc = ble_gap_set_data_len(s_conn, MP_BLE_DLE_TX_OCTETS,
+                                     MP_BLE_DLE_TX_TIME_US);
+    if (dl_rc != 0 && dl_rc != BLE_HS_ENOTSUP) {
+        ESP_LOGD(TAG, "set data len rc=%d", dl_rc);
+    }
+#if MYNEWT_VAL(BLE_LL_CFG_FEAT_LE_2M_PHY)
+    int phy_rc = ble_gap_set_prefered_le_phy(s_conn,
+                                             BLE_GAP_LE_PHY_2M_MASK,
+                                             BLE_GAP_LE_PHY_2M_MASK,
+                                             BLE_GAP_LE_PHY_CODED_ANY);
+    if (phy_rc != 0 && phy_rc != BLE_HS_ENOTSUP) {
+        ESP_LOGD(TAG, "set 2M phy rc=%d", phy_rc);
+    }
+#endif
 }
 
 /* 空闲连接降频（50–75 ms, latency 4），显著降低射频保活功耗，不影响下次上传即时切回高速。 */
@@ -816,8 +936,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             /* 连接建立时控制器已停止可连接广播；不改 s_adv_wanted。 */
             s_adv_on = false;
             s_param_req_ms = 0;
+            ble_apply_tx_power();
             ESP_LOGI(TAG, "connected");
-            request_fast_params();
+            request_fast_params(true);
+            request_high_throughput_link();
             exchange_mtu_best_effort();
             if (s_conn_cb != NULL) {
                 s_conn_cb(1);
@@ -867,11 +989,28 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_CONN_UPDATE:
         if (event->conn_update.status == 0) {
-            ESP_LOGD(TAG, "conn params updated");
+            struct ble_gap_conn_desc d;
+            if (ble_gap_conn_find(event->conn_update.conn_handle, &d) == 0) {
+                ESP_LOGI(TAG, "conn params updated: itvl=%u latency=%u",
+                         (unsigned)d.conn_itvl, (unsigned)d.conn_latency);
+            }
         } else {
             ESP_LOGD(TAG, "conn update failed status=%d",
                      event->conn_update.status);
         }
+        return 0;
+
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        ESP_LOGI(TAG, "dle updated: tx=%u rx=%u",
+                 (unsigned)event->data_len_chg.max_tx_octets,
+                 (unsigned)event->data_len_chg.max_rx_octets);
+        return 0;
+
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        ESP_LOGI(TAG, "phy updated: status=%d tx=%u rx=%u",
+                 event->phy_updated.status,
+                 (unsigned)event->phy_updated.tx_phy,
+                 (unsigned)event->phy_updated.rx_phy);
         return 0;
 
     case BLE_GAP_EVENT_MTU:
@@ -915,7 +1054,10 @@ static void on_host_reset(int reason)
 
 static void on_host_sync(void)
 {
-    /* 只推导地址类型，**不读也不打印** MAC（P §11#5/§12#43）。 */
+    /* 确保本地身份地址就绪后再推导地址类型，**不读也不打印** MAC（P §11#5/§12#43）。 */
+    if (ble_hs_util_ensure_addr(0) != 0) {
+        ESP_LOGW(TAG, "ensure addr failed");
+    }
     int rc = ble_hs_id_infer_auto(0, &s_addr_type);
     if (rc != 0) {
         s_addr_type = BLE_OWN_ADDR_PUBLIC;
@@ -937,7 +1079,7 @@ static void host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
-/* 停止广播并清除本地状态；可在运行期关闭前后重复调用。 */
+/* 停止广播并清除本地状态；可在关闭流程前后重复调用。 */
 static void adv_force_stop(void)
 {
     if (s_adv_mtx != NULL &&
@@ -955,6 +1097,67 @@ static void adv_force_stop(void)
     }
 }
 
+/* 对称清理 GATT 服务缓存、彻底反初始化 Host 与控制器，并在 S3 上清理 PHY 频点就绪标志。 */
+static void ble_deinit_controller_and_phy(void)
+{
+    ble_svc_gatt_deinit();
+
+    esp_err_t de = nimble_port_deinit();
+    if (de != ESP_OK) {
+        ESP_LOGW(TAG, "nimble_port_deinit: %s", esp_err_to_name(de));
+    }
+
+#if CONFIG_IDF_TARGET_ESP32S3
+    /* 控制器反初始化已切断 Modem 电源域，补清 PHY 频率表就绪标志，确保下次
+     * 重新打开蓝牙时 phy_wakeup_init() 重跑 get_rf_freq_init() 重建射频频点表。 */
+    phy_init_flag();
+#endif
+}
+
+/* 彻底停用广播/连接/Host 与控制器，重置运行状态并释放运行期禁轻睡锁（调用者已持启停临界锁）。 */
+static void ble_teardown_stack(void)
+{
+    s_adv_wanted = false;
+    s_started = false;
+    adv_force_stop();
+
+    if (s_connected && s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        (void)ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+        for (int i = 0; i < 50 && s_connected; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    adv_force_stop();
+
+    if (s_stack_inited) {
+        int rc = nimble_port_stop();
+        if (rc != 0) {
+            ESP_LOGW(TAG, "nimble_port_stop rc=%d", rc);
+        } else if (s_host_exit_sem != NULL) {
+            (void)xSemaphoreTake(s_host_exit_sem, pdMS_TO_TICKS(1000));
+        }
+        /* 等待高优先级 nimble_host 完成自删，防止 deinit 期间上下文仍被访问。 */
+        vTaskDelay(pdMS_TO_TICKS(20));
+
+        ble_deinit_controller_and_phy();
+    }
+
+    s_stack_inited = false;
+    s_started = false;
+    s_synced = false;
+    s_adv_wanted = false;
+    ble_reset_runtime_state();
+    s_h_main = 0;
+    s_h_rxtx = 0;
+    s_h_batt = 0;
+    s_h_temp = 0;
+    if (s_host_sync_sem != NULL) {
+        (void)xSemaphoreTake(s_host_sync_sem, 0);
+    }
+    ble_hw_ctrl(false);
+    ble_run_ls_release();
+}
+
 /* ------------------------------------------------------------------ *
  * 公共 API
  * ------------------------------------------------------------------ */
@@ -964,31 +1167,18 @@ int mp_ble_start(void)
         return 0;
     }
 
+    /* 若上次异常状态遗留了已初始化标志，先彻底清理再重新起步。 */
+    if (s_stack_inited) {
+        ble_pm_lock_acquire();
+        ble_teardown_stack();
+        ble_pm_lock_release();
+    }
+
     /* PORT_SPEC §10.1 例外 2：整个工程只有这一处读 mp_settings。
      * main.c 已保证 mp_settings_defaults() 先于本函数执行（§6.7）。 */
     s_adv_wanted = mp_settings.ble_enabled ? true : false;
     ble_reset_runtime_state();
     adv_payload_build();
-
-    if (s_stack_inited) {
-        /* 协议栈与已校准 PHY 仍常驻，只需激活运行标志并恢复广播。 */
-        ble_pm_lock_acquire();
-        s_started = true;
-        if (!s_synced && s_host_sync_sem != NULL) {
-            if (xSemaphoreTake(s_host_sync_sem, pdMS_TO_TICKS(1500)) != pdPASS) {
-                ESP_LOGW(TAG, "host resync wait timeout");
-            }
-        }
-        if (s_adv_wanted && s_synced && !s_adv_on) {
-            adv_apply_with_retry(3);
-        }
-        ble_pm_lock_release();
-
-        ESP_LOGI(TAG, "resumed: %s, synced=%d, adv %s",
-                 MP_BLE_NAME, s_synced ? 1 : 0, s_adv_on ? "on" : "off");
-        return 0;
-    }
-
     s_synced = false;
 
     if (s_req_q == NULL) {
@@ -1011,15 +1201,29 @@ int mp_ble_start(void)
     (void)xSemaphoreTake(s_host_exit_sem, 0);
     (void)xSemaphoreTake(s_host_sync_sem, 0);
 
-    /* 锁定 APB 高频并暂禁自动轻睡，覆盖整个控制器/PHY 唤醒与 Host 同步过程。 */
+    /* 锁定 CPU 240 MHz 并保持禁轻睡锁，覆盖 RF 全量校准、协议栈拉起与整个开启周期。 */
     ble_pm_lock_acquire();
+    ble_run_ls_acquire();
+    ble_hw_ctrl(true);
 
     esp_err_t e = nimble_port_init();
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(e));
+        ble_hw_ctrl(false);
+        ble_run_ls_release();
         ble_pm_lock_release();
         return -2;
     }
+    ble_apply_tx_power();
+
+#if CONFIG_IDF_TARGET_ESP32S3
+    /* 首次成功后钉住 84 B PHY 数字寄存器备份缓冲区，后续关闭停栈释放 Modem 电源域时
+     * 仍保留备份指针，保证下次重开蓝牙可完整恢复 21 个 PHY 数字寄存器。 */
+    if (!s_phy_retention_pinned) {
+        esp_phy_modem_init(SLEEP_MODEM_BT);
+        s_phy_retention_pinned = true;
+    }
+#endif
 
     ble_hs_cfg.reset_cb = on_host_reset;
     ble_hs_cfg.sync_cb = on_host_sync;
@@ -1031,7 +1235,10 @@ int mp_ble_start(void)
     ble_hs_cfg.sm_sc = 0;
 
     if (gatt_register() != 0) {
-        (void)nimble_port_deinit();
+        ble_deinit_controller_and_phy();
+        ble_reset_runtime_state();
+        ble_hw_ctrl(false);
+        ble_run_ls_release();
         ble_pm_lock_release();
         return -3;
     }
@@ -1053,11 +1260,23 @@ int mp_ble_start(void)
     s_started = true;
     nimble_port_freertos_init(host_task);
 
-    /* 等待 NimBLE host 同步并落实广播，避免返回前切频/轻睡打断 HCI 启动序列。 */
-    if (xSemaphoreTake(s_host_sync_sem, pdMS_TO_TICKS(1500)) != pdPASS) {
+    /* 等待 NimBLE host 同步并落实真实广播态（最长 3000 ms），防止假成功掩盖射频启动失败。 */
+    if (xSemaphoreTake(s_host_sync_sem, pdMS_TO_TICKS(3000)) != pdPASS) {
         ESP_LOGW(TAG, "host sync wait timeout");
-    } else if (s_adv_wanted && !s_adv_on) {
+    } else if (s_adv_wanted &&
+               (!s_adv_on || ble_gap_adv_active() == 0)) {
         adv_apply_with_retry(3);
+    }
+
+    bool active = s_synced && (ble_gap_adv_active() != 0);
+    bool adv_ok = !s_adv_wanted || s_connected || (s_adv_on && active);
+    if (!s_synced || !adv_ok) {
+        ESP_LOGE(TAG, "ble start incomplete (synced=%d want=%d adv=%d active=%d); rolling back",
+                 s_synced ? 1 : 0, s_adv_wanted ? 1 : 0,
+                 s_adv_on ? 1 : 0, active ? 1 : 0);
+        ble_teardown_stack();
+        ble_pm_lock_release();
+        return -4;
     }
 
     ble_pm_lock_release();
@@ -1069,70 +1288,21 @@ int mp_ble_start(void)
 
 void mp_ble_stop(void)
 {
-    if (!s_started) {
+    if (!s_started && !s_stack_inited) {
+        ble_run_ls_release();
         return;
     }
 
-    /* 运行期停用：仅断开连接并停广播，让控制器进入 Modem Sleep，不摧毁 Modem 电源域与 PHY 校准态。 */
+    /* 运行期与休眠前统一彻底停栈，切断 Modem 电源域并释放全部 PM/btLS 锁，恢复阅读轻睡。 */
     ble_pm_lock_acquire();
-
-    s_adv_wanted = false;
-    s_started = false;
-    adv_force_stop();
-
-    if (s_connected && s_conn != BLE_HS_CONN_HANDLE_NONE) {
-        (void)ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
-        for (int i = 0; i < 50 && s_connected; i++) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
-
-    adv_force_stop();
-    ble_reset_runtime_state();
-
+    ble_teardown_stack();
     ble_pm_lock_release();
-    ESP_LOGI(TAG, "ble paused (radio idle)");
+    ESP_LOGI(TAG, "ble stopped (radio off)");
 }
 
 void mp_ble_shutdown(void)
 {
     mp_ble_stop();
-    if (!s_stack_inited) {
-        return;
-    }
-
-    /* 深睡或重启前彻底停止并反初始化 Host 与控制器，全面释放射频与晶振保持锁。 */
-    ble_pm_lock_acquire();
-
-    int rc = nimble_port_stop();
-    if (rc != 0) {
-        ESP_LOGW(TAG, "nimble_port_stop rc=%d", rc);
-    } else if (s_host_exit_sem != NULL) {
-        (void)xSemaphoreTake(s_host_exit_sem, pdMS_TO_TICKS(1000));
-    }
-    /* 等待高优先级 nimble_host 完成自删，防止 deinit 期间上下文仍被访问。 */
-    vTaskDelay(pdMS_TO_TICKS(20));
-
-    esp_err_t de = nimble_port_deinit();
-    if (de != ESP_OK) {
-        ESP_LOGW(TAG, "nimble_port_deinit: %s", esp_err_to_name(de));
-    }
-
-    s_stack_inited = false;
-    s_started = false;
-    s_synced = false;
-    s_adv_wanted = false;
-    ble_reset_runtime_state();
-    s_h_main = 0;
-    s_h_rxtx = 0;
-    s_h_batt = 0;
-    s_h_temp = 0;
-    if (s_host_sync_sem != NULL) {
-        (void)xSemaphoreTake(s_host_sync_sem, 0);
-    }
-
-    ble_pm_lock_release();
-    ESP_LOGI(TAG, "ble stack shutdown");
 }
 
 uint8_t mp_ble_running(void)
@@ -1197,10 +1367,9 @@ void mp_ble_set_upload_active(uint8_t on)
         return;
     }
     if (v) {
-        /* 上传前把链路压到 7.5–10 ms 并确认 MTU（ble.c:187-190、
-         * ebook_ble.c:234/650）。这是"上传通知"的链路侧部分：
-         * 数据水位通知由 app 调 mp_ble_notify_written()。 */
-        request_fast_params();
+        /* 上传前立即把链路压到 7.5–15 ms 零延迟并确认 DLE/2M PHY/MTU。 */
+        request_fast_params(true);
+        request_high_throughput_link();
         exchange_mtu_best_effort();
     } else {
         /* 上传结束立即切回省电连接参数，降低射频保活功耗。 */

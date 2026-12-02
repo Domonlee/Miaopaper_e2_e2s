@@ -21,12 +21,14 @@
 #include "esp_efuse.h"
 #include "esp_err.h"
 #include "esp_flash.h"
+#include "esp_flash_chips/esp_flash_types.h"
+#include "esp_flash_chips/spi_flash_chip_driver.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_private/system_internal.h"
-#include "esp_rom_spiflash.h"
+#include "esp_rom_sys.h"
 #include "esp_secure_boot.h"
 #include "esp32s3/rom/cache.h"
 #include "esp32s3/rom/rtc.h"
@@ -74,6 +76,25 @@ static uint32_t align_up_4k(uint32_t n)
     return (n + OTA_SECTOR_SIZE - 1u) & ~(OTA_SECTOR_SIZE - 1u);
 }
 
+static uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_be32(uint8_t out[4], uint32_t v)
+{
+    out[0] = (uint8_t)((v >> 24) & 0xFFu);
+    out[1] = (uint8_t)((v >> 16) & 0xFFu);
+    out[2] = (uint8_t)((v >> 8) & 0xFFu);
+    out[3] = (uint8_t)(v & 0xFFu);
+}
+
 static bool is_ota_app_part(const esp_partition_t *p)
 {
     return p && p->type == ESP_PARTITION_TYPE_APP &&
@@ -87,11 +108,15 @@ static bool ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
 }
 
 /* 确认 [MP_OTA_STAGE_HDR_ADDR, MP_OTA_STAGE_DATA_ADDR + max_len) 与分区表零重叠。 */
-static bool stage_region_clear_of_partitions(uint32_t data_len, uint32_t flash_size)
+static bool stage_region_clear_of_partitions(uint32_t data_len, uint32_t flash_size,
+                                             uint8_t head_out[4])
 {
     uint64_t st0 = MP_OTA_STAGE_HDR_ADDR;
     uint64_t st1 = (uint64_t)MP_OTA_STAGE_DATA_ADDR + align_up_4k(data_len);
     if (st1 > flash_size) {
+        if (head_out) {
+            write_be32(head_out, (uint32_t)st1);
+        }
         return false;
     }
 
@@ -105,6 +130,9 @@ static bool stage_region_clear_of_partitions(uint32_t data_len, uint32_t flash_s
             break;
         }
         if (ranges_overlap(st0, st1, p->address, (uint64_t)p->address + p->size)) {
+            if (head_out) {
+                write_be32(head_out, (uint32_t)p->address);
+            }
             ok = false;
             break;
         }
@@ -154,8 +182,9 @@ static bool detect_other_slot_is_stock(const esp_partition_t *run)
                    sizeof(desc.project_name)) == 0;
 }
 
-/* 检查区间 [addr, addr + len) 是否全部为擦除态 0xFF。 */
-static bool flash_region_is_blank(uint32_t addr, uint32_t len)
+/* 检查区间 [addr, addr + len) 是否全部为擦除态 0xFF；遇非 0xFF 或读失败写入诊断信息。 */
+static bool flash_region_is_blank(uint32_t addr, uint32_t len,
+                                  uint8_t *reason_out, uint8_t head_out[4])
 {
     uint32_t off = 0;
     while (off < len) {
@@ -164,11 +193,23 @@ static bool flash_region_is_blank(uint32_t addr, uint32_t len)
             n = OTA_SECTOR_SIZE;
         }
         if (esp_flash_read(NULL, s_ota_verify_buf, addr + off, n) != ESP_OK) {
+            if (reason_out) {
+                *reason_out = MP_OTA_REASON_FLASH_READ_ERR;
+            }
+            if (head_out) {
+                write_be32(head_out, addr + off);
+            }
             return false;
         }
         uint32_t words = n / sizeof(uint32_t);
         for (uint32_t i = 0; i < words; i++) {
             if (s_ota_verify_buf[i] != 0xFFFFFFFFu) {
+                if (reason_out) {
+                    *reason_out = MP_OTA_REASON_STAGE_NON_BLANK;
+                }
+                if (head_out) {
+                    memcpy(head_out, &s_ota_verify_buf[i], 4u);
+                }
                 return false;
             }
         }
@@ -177,38 +218,142 @@ static bool flash_region_is_blank(uint32_t addr, uint32_t len)
     return true;
 }
 
-/* 检查暂存区是否归本引擎使用：要么带 "MPOTASTG" 魔数头，要么完全空白(0xFF)。 */
-static bool stage_region_ready(uint32_t total_len, bool full_scan)
+/* 严格校验 0x530000 处是否存在历史 Bad Apple ("BAPL") 帧数据，计算其占用上界以便安全回收。 */
+static bool stage_detect_legacy_badapple(uint32_t flash_size, uint32_t *bapl_end_out)
+{
+    uint8_t hdr[16] __attribute__((aligned(4)));
+    if (esp_flash_read(NULL, hdr, MP_OTA_STAGE_HDR_ADDR, sizeof(hdr)) != ESP_OK) {
+        return false;
+    }
+    if (memcmp(hdr, "BAPL", 4) != 0 || hdr[4] != 1u) {
+        return false;
+    }
+    uint16_t fps = read_le16(hdr + 6);
+    uint16_t w = read_le16(hdr + 8);
+    uint16_t h = read_le16(hdr + 10);
+    uint32_t count = read_le32(hdr + 12);
+    if (w != 250u || h != 122u || fps < 1u || fps > 10u ||
+        count == 0u || count > 4000u) {
+        return false;
+    }
+
+    uint32_t last_ent_addr = MP_OTA_STAGE_HDR_ADDR + 16u + (count - 1u) * 8u;
+    uint8_t last_ent[8] __attribute__((aligned(4)));
+    if (esp_flash_read(NULL, last_ent, last_ent_addr, sizeof(last_ent)) != ESP_OK) {
+        return false;
+    }
+    uint32_t last_off = read_le32(last_ent);
+    if (last_off > 0x1E0000u) {
+        return false;
+    }
+
+    uint64_t bapl_len = 16ull + (uint64_t)count * 8ull + (uint64_t)last_off + 2048ull;
+    uint64_t stage_cap = (uint64_t)MP_OTA_STAGE_DATA_ADDR + MP_OTA_MAX_IMAGE_SIZE;
+    if (MP_OTA_STAGE_HDR_ADDR + bapl_len > flash_size ||
+        MP_OTA_STAGE_HDR_ADDR + bapl_len > stage_cap) {
+        return false;
+    }
+
+    if (bapl_end_out) {
+        *bapl_end_out = align_up_4k(MP_OTA_STAGE_HDR_ADDR + (uint32_t)bapl_len);
+    }
+    return true;
+}
+
+/* 检查暂存区是否归本引擎使用：认可 "MPOTASTG" v1、合法历史 "BAPL" 残留或全空白(0xFF)。 */
+static bool stage_region_ready(uint32_t total_len, uint32_t flash_size,
+                               bool full_scan, uint8_t *reason_out,
+                               uint8_t head_out[4])
 {
     ota_stage_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     if (esp_flash_read(NULL, &hdr, MP_OTA_STAGE_HDR_ADDR, sizeof(hdr)) != ESP_OK) {
+        if (reason_out) {
+            *reason_out = MP_OTA_REASON_FLASH_READ_ERR;
+        }
+        if (head_out) {
+            write_be32(head_out, MP_OTA_STAGE_HDR_ADDR);
+        }
         return false;
     }
     if (memcmp(hdr.magic, OTA_STAGE_MAGIC, 8) == 0 &&
         hdr.version == OTA_STAGE_HDR_VER) {
         return true;
     }
-    if (!full_scan) {
-        /* 快速只读检测（0x50 信息接口）：检查头扇区是否空白。 */
-        return flash_region_is_blank(MP_OTA_STAGE_HDR_ADDR, OTA_SECTOR_SIZE);
+
+    uint32_t bapl_end = 0;
+    if (stage_detect_legacy_badapple(flash_size, &bapl_end)) {
+        ESP_LOGI(TAG, "legacy BAPL stage detected (end=0x%06x), reclaimable",
+                 (unsigned)bapl_end);
+        if (!full_scan) {
+            return true;
+        }
+        uint32_t stage_end = MP_OTA_STAGE_DATA_ADDR + align_up_4k(total_len);
+        if (stage_end <= bapl_end) {
+            return true;
+        }
+        uint32_t tail_start = (bapl_end > MP_OTA_STAGE_DATA_ADDR)
+                                  ? bapl_end
+                                  : MP_OTA_STAGE_DATA_ADDR;
+        return flash_region_is_blank(tail_start, stage_end - tail_start,
+                                     reason_out, head_out);
     }
-    if (!flash_region_is_blank(MP_OTA_STAGE_HDR_ADDR, OTA_SECTOR_SIZE)) {
+
+    if (!flash_region_is_blank(MP_OTA_STAGE_HDR_ADDR, OTA_SECTOR_SIZE,
+                               reason_out, head_out)) {
         return false;
     }
-    return flash_region_is_blank(MP_OTA_STAGE_DATA_ADDR, align_up_4k(total_len));
+    if (!full_scan) {
+        return true;
+    }
+    return flash_region_is_blank(MP_OTA_STAGE_DATA_ADDR, align_up_4k(total_len),
+                                 reason_out, head_out);
 }
 
-static bool env_supports_self_ota(uint32_t *flash_size_out)
+/* 探测并核对物理 Flash 容量；仅在物理实测确认 ≥8 MiB 时同步扩展运行期容量上限。 */
+static bool env_supports_self_ota(uint32_t *flash_size_out, uint8_t *reason_out,
+                                  uint8_t *flash_mb_out)
 {
     if (esp_secure_boot_enabled() || esp_efuse_is_flash_encryption_enabled()) {
+        if (reason_out) {
+            *reason_out = MP_OTA_REASON_SEC_OR_ENC;
+        }
         return false;
     }
-    uint32_t flash_size = 0;
-    if (esp_flash_get_size(NULL, &flash_size) != ESP_OK ||
-        flash_size < OTA_FLASH_MIN_SIZE) {
+
+    uint32_t cfg_size = 0;
+    uint32_t phys_size = 0;
+    esp_err_t cfg_err = esp_flash_get_size(NULL, &cfg_size);
+    esp_err_t phys_err = esp_flash_get_physical_size(NULL, &phys_size);
+    uint32_t flash_size = (phys_err == ESP_OK && phys_size != 0u) ? phys_size : cfg_size;
+    if ((cfg_err != ESP_OK && phys_err != ESP_OK) || flash_size == 0u) {
+        if (reason_out) {
+            *reason_out = MP_OTA_REASON_FLASH_READ_ERR;
+        }
         return false;
     }
+
+    if (flash_mb_out) {
+        uint32_t mb = flash_size / (1024u * 1024u);
+        *flash_mb_out = (uint8_t)((mb > 255u) ? 255u : mb);
+    }
+
+    if (flash_size < OTA_FLASH_MIN_SIZE) {
+        if (reason_out) {
+            *reason_out = MP_OTA_REASON_FLASH_TOO_SMALL;
+        }
+        return false;
+    }
+
+    /* 原厂 Bootloader 头可能声明为 4 MiB；实测物理芯片 ≥8 MiB 时同步放开读写边界。 */
+    if (phys_err == ESP_OK && phys_size >= OTA_FLASH_MIN_SIZE) {
+        if (esp_flash_default_chip && esp_flash_default_chip->size < phys_size) {
+            ESP_LOGI(TAG, "expanding default flash chip size %u -> %u",
+                     (unsigned)esp_flash_default_chip->size, (unsigned)phys_size);
+            esp_flash_default_chip->size = phys_size;
+        }
+    }
+
     if (flash_size_out) {
         *flash_size_out = flash_size;
     }
@@ -223,6 +368,7 @@ void mp_ota_get_info(mp_ota_info_t *out)
     memset(out, 0, sizeof(*out));
     out->running_slot = 0xFFu;
     out->max_size = MP_OTA_MAX_IMAGE_SIZE;
+    out->stage_reason = MP_OTA_REASON_BAD_SLOT;
 
     const esp_app_desc_t *desc = esp_app_get_description();
     if (desc) {
@@ -241,10 +387,25 @@ void mp_ota_get_info(mp_ota_info_t *out)
         out->other_is_stock = detect_other_slot_is_stock(run) ? 1u : 0u;
     }
 
-    if (run && env_supports_self_ota(&flash_size) &&
-        stage_region_clear_of_partitions(run->size, flash_size) &&
-        stage_region_ready(run->size, false)) {
+    if (!run) {
+        out->stage_reason = MP_OTA_REASON_BAD_SLOT;
+    } else if (!env_supports_self_ota(&flash_size, &out->stage_reason, &out->flash_mb)) {
+        /* stage_reason 与 flash_mb 已由 env_supports_self_ota 填充 */
+    } else if (!stage_region_clear_of_partitions(run->size, flash_size, out->stage_head)) {
+        out->stage_reason = MP_OTA_REASON_PART_OVERLAP;
+    } else if (!stage_region_ready(run->size, flash_size, false,
+                                   &out->stage_reason, out->stage_head)) {
+        /* stage_reason 与 stage_head 已由 stage_region_ready 填充 */
+    } else {
         out->stage_ok = 1u;
+        out->stage_reason = MP_OTA_REASON_OK;
+    }
+
+    if (!out->stage_ok) {
+        ESP_LOGW(TAG, "ota stage not ready: reason=%u flash=%uMB head=%02x%02x%02x%02x",
+                 (unsigned)out->stage_reason, (unsigned)out->flash_mb,
+                 out->stage_head[0], out->stage_head[1],
+                 out->stage_head[2], out->stage_head[3]);
     }
 }
 
@@ -265,8 +426,12 @@ uint8_t mp_ota_begin(uint32_t total_len, const uint8_t sha256[32],
     }
 
     uint32_t flash_size = 0;
-    if (!env_supports_self_ota(&flash_size)) {
-        ESP_LOGW(TAG, "ota rejected: unsupported flash/security config");
+    uint8_t reason = MP_OTA_REASON_OK;
+    uint8_t flash_mb = 0;
+    uint8_t head[4] = {0};
+    if (!env_supports_self_ota(&flash_size, &reason, &flash_mb)) {
+        ESP_LOGW(TAG, "ota rejected: env reason=%u flash=%uMB",
+                 (unsigned)reason, (unsigned)flash_mb);
         return MP_ST_FAIL;
     }
 
@@ -275,13 +440,17 @@ uint8_t mp_ota_begin(uint32_t total_len, const uint8_t sha256[32],
         ESP_LOGW(TAG, "ota rejected: invalid running slot or image too large");
         return MP_ST_BAD_PARAM;
     }
-    if (!stage_region_clear_of_partitions(total_len, flash_size)) {
-        ESP_LOGW(TAG, "ota rejected: stage region overlaps partition table");
+    if (!stage_region_clear_of_partitions(total_len, flash_size, head)) {
+        ESP_LOGW(TAG, "ota rejected: stage overlaps partition %02x%02x%02x%02x",
+                 head[0], head[1], head[2], head[3]);
         return MP_ST_OTA_STAGE_DIRTY;
     }
-    if (!stage_region_ready(total_len, true)) {
-        ESP_LOGW(TAG, "ota rejected: unexpected non-FF data in 0x530000+ stage");
-        return MP_ST_OTA_STAGE_DIRTY;
+    if (!stage_region_ready(total_len, flash_size, true, &reason, head)) {
+        ESP_LOGW(TAG, "ota rejected: stage not ready reason=%u head=%02x%02x%02x%02x",
+                 (unsigned)reason, head[0], head[1], head[2], head[3]);
+        return (reason == MP_OTA_REASON_FLASH_READ_ERR)
+                   ? MP_ST_OTA_FLASH_ERR
+                   : MP_ST_OTA_STAGE_DIRTY;
     }
 
     /* 写入暂存元数据头，标记本区域已由阅读器 OTA 引擎接管。 */
@@ -295,6 +464,13 @@ uint8_t mp_ota_begin(uint32_t total_len, const uint8_t sha256[32],
     if (esp_flash_erase_region(NULL, MP_OTA_STAGE_HDR_ADDR, OTA_SECTOR_SIZE) != ESP_OK ||
         esp_flash_write(NULL, &hdr, MP_OTA_STAGE_HDR_ADDR, sizeof(hdr)) != ESP_OK) {
         ESP_LOGE(TAG, "stage header write failed");
+        return MP_ST_OTA_FLASH_ERR;
+    }
+
+    /* 一次性预擦除全部暂存数据区（IDF 自动使用 64 KiB 块擦），避免传输期每 4 KiB 同步擦除冻结蓝牙。 */
+    uint32_t aligned_len = align_up_4k(total_len);
+    if (esp_flash_erase_region(NULL, MP_OTA_STAGE_DATA_ADDR, aligned_len) != ESP_OK) {
+        ESP_LOGE(TAG, "stage data pre-erase failed (%u B)", (unsigned)aligned_len);
         return MP_ST_OTA_FLASH_ERR;
     }
 
@@ -319,11 +495,9 @@ uint8_t mp_ota_begin(uint32_t total_len, const uint8_t sha256[32],
 static uint8_t flush_stage_sector(void)
 {
     uint32_t addr = MP_OTA_STAGE_DATA_ADDR + s_sector_base;
-    if (esp_flash_erase_region(NULL, addr, OTA_SECTOR_SIZE) != ESP_OK ||
-        esp_flash_write(NULL, s_ota_copy_buf, addr, OTA_SECTOR_SIZE) != ESP_OK ||
-        esp_flash_read(NULL, s_ota_verify_buf, addr, OTA_SECTOR_SIZE) != ESP_OK ||
-        memcmp(s_ota_copy_buf, s_ota_verify_buf, OTA_SECTOR_SIZE) != 0) {
-        ESP_LOGE(TAG, "stage flash write/verify failed at 0x%06x", (unsigned)addr);
+    /* 暂存区已在 0x51 阶段预擦除，此处仅顺序页编程；整包完整性由 0x53 SHA-256 + esp_image_verify 兜底。 */
+    if (esp_flash_write(NULL, s_ota_copy_buf, addr, OTA_SECTOR_SIZE) != ESP_OK) {
+        ESP_LOGE(TAG, "stage flash write failed at 0x%06x", (unsigned)addr);
         return MP_ST_OTA_FLASH_ERR;
     }
     s_sector_base += OTA_SECTOR_SIZE;
@@ -515,19 +689,105 @@ void mp_ota_abort(void)
     s_sector_base = 0;
 }
 
+/* 关 Cache 后专用的无 OS 回调表（全函数驻留 IRAM，零锁/零 yield/零阻塞）。 */
+static IRAM_ATTR esp_err_t ota_os_start(void *arg, uint32_t flags)
+{
+    (void)arg;
+    (void)flags;
+    return ESP_OK;
+}
+
+static IRAM_ATTR esp_err_t ota_os_end(void *arg)
+{
+    (void)arg;
+    return ESP_OK;
+}
+
+static IRAM_ATTR esp_err_t ota_os_delay_us(void *arg, uint32_t us)
+{
+    (void)arg;
+    esp_rom_delay_us(us);
+    return ESP_OK;
+}
+
+DRAM_ATTR static const esp_flash_os_functions_t s_ota_iram_os_funcs = {
+    .start = ota_os_start,
+    .end = ota_os_end,
+    .delay_us = ota_os_delay_us,
+    .region_protected = NULL,
+    .get_temp_buffer = NULL,
+    .release_temp_buffer = NULL,
+    .yield = NULL,
+    .check_yield = NULL,
+};
+
+/* 纯 IRAM 原子单扇区读取 helper：带 3 次重试，均走 IDF IRAM chip_drv 与当前 SPI1 模式完全同源。 */
+static IRAM_ATTR int ota_iram_read_sector(esp_flash_t *chip, const spi_flash_chip_t *drv,
+                                          uint32_t addr, uint32_t *buf)
+{
+    for (int r = 0; r < 3; r++) {
+        if (drv->read(chip, buf, addr, OTA_SECTOR_SIZE) == ESP_OK) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 纯 IRAM 原子单扇区写入+读回逐字校验 helper（need_erase=true 时先擦除该 4 KiB 扇区）。 */
+static IRAM_ATTR int ota_iram_program_verify_sector(esp_flash_t *chip,
+                                                    const spi_flash_chip_t *drv,
+                                                    uint32_t dst_addr,
+                                                    bool need_erase)
+{
+    for (int attempt = 0; attempt < 5; attempt++) {
+        bool erase_this = need_erase || (attempt > 0);
+        if (erase_this) {
+            if (drv->set_chip_write_protect &&
+                drv->set_chip_write_protect(chip, false) != ESP_OK) {
+                continue;
+            }
+            if (drv->erase_sector(chip, dst_addr) != ESP_OK) {
+                continue;
+            }
+        }
+        if (drv->set_chip_write_protect &&
+            drv->set_chip_write_protect(chip, false) != ESP_OK) {
+            continue;
+        }
+        if (drv->write(chip, s_ota_copy_buf, dst_addr, OTA_SECTOR_SIZE) != ESP_OK) {
+            continue;
+        }
+        if (drv->read(chip, s_ota_verify_buf, dst_addr, OTA_SECTOR_SIZE) != ESP_OK) {
+            continue;
+        }
+        int diff = 0;
+        for (uint32_t k = 0; k < (OTA_SECTOR_SIZE / sizeof(uint32_t)); k++) {
+            if (s_ota_copy_buf[k] != s_ota_verify_buf[k]) {
+                diff = 1;
+                break;
+            }
+        }
+        if (!diff) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* 纯 IRAM 原子自刷写器：
  *   - 关中断、关全部看门狗、复位并暂停另一核、关闭 ICache/DCache；
- *   - 仅调用芯片 Mask ROM SPI Flash 函数将暂存区逐 4 KiB 扇区拷贝到运行槽并逐字读回校验；
- *   - 完成后调用常驻 IRAM 的 esp_restart_noos() 软复位。
+ *   - 直接复用与暂存区完全同源的 IDF IRAM/ROM 芯片驱动（支持 64 KiB 块擦除加速），
+ *     彻底消除 esp_rom_spiflash 与 IDF 80 MHz DIO 状态机之间的不兼容；
+ *   - 全部成功后再调用常驻 IRAM 的 esp_restart_noos() 软复位。
  * 注意：本函数体内严禁出现任何日志、libc Flash 调用或 DROM 常量访问！ */
 static void IRAM_ATTR __attribute__((noinline, noreturn))
-ota_iram_copy_and_reboot(uint32_t src_addr, uint32_t dst_addr,
-                         uint32_t aligned_len)
+ota_iram_copy_and_reboot(esp_flash_t *chip, uint32_t src_addr, uint32_t dst_addr,
+                         uint32_t aligned_len, uint32_t expected_w0)
 {
     /* 1) 屏蔽本核所有中断。 */
     esp_cpu_intr_disable(0xFFFFFFFFu);
 
-    /* 2) 关闭 TG0/TG1/RTC 看门狗，避免 4~6 秒连续擦写触发 300 ms 中断看门狗复位。
+    /* 2) 关闭 TG0/TG1/RTC 看门狗，避免连续擦写触发 300 ms 中断看门狗复位。
      *    逐字段赋值避免编译器生成位于 DROM 的结构体初始化常量。 */
     wdt_hal_context_t wdt0;
     wdt0.inst = WDT_MWDT0;
@@ -563,51 +823,49 @@ ota_iram_copy_and_reboot(uint32_t src_addr, uint32_t dst_addr,
     Cache_Disable_ICache();
     Cache_Disable_DCache();
 
-    /* 5) 解锁 SPI Flash 写保护并逐 4 KiB 扇区拷贝 + 读回校验。 */
-    (void)esp_rom_spiflash_unlock();
+    /* 5) 切换为纯 IRAM 无 OS Flash 回调表，先验证暂存区首扇区可读且魔数匹配再动手擦写目标槽。 */
+    chip->os_func = &s_ota_iram_os_funcs;
+    chip->os_func_data = NULL;
+    const spi_flash_chip_t *drv = chip->chip_drv;
 
-    for (uint32_t off = 0; off < aligned_len; off += OTA_SECTOR_SIZE) {
-        int read_ok = 0;
-        for (int r = 0; r < 3; r++) {
-            if (esp_rom_spiflash_read(src_addr + off, s_ota_copy_buf,
-                                      OTA_SECTOR_SIZE) == ESP_ROM_SPIFLASH_RESULT_OK) {
-                read_ok = 1;
-                break;
-            }
-        }
-        if (!read_ok) {
-            break;
-        }
+    if (!ota_iram_read_sector(chip, drv, src_addr, s_ota_copy_buf) ||
+        s_ota_copy_buf[0] != expected_w0) {
+        /* 尚未擦除运行槽任何一字节：原封不动重启保留当前第三方固件！ */
+        esp_restart_noos();
+    }
 
-        int wrote_ok = 0;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            if (esp_rom_spiflash_erase_sector((dst_addr + off) / OTA_SECTOR_SIZE) !=
-                ESP_ROM_SPIFLASH_RESULT_OK) {
-                continue;
-            }
-            if (esp_rom_spiflash_write(dst_addr + off, s_ota_copy_buf,
-                                       OTA_SECTOR_SIZE) != ESP_ROM_SPIFLASH_RESULT_OK) {
-                continue;
-            }
-            if (esp_rom_spiflash_read(dst_addr + off, s_ota_verify_buf,
-                                      OTA_SECTOR_SIZE) != ESP_ROM_SPIFLASH_RESULT_OK) {
-                continue;
-            }
-            int diff = 0;
-            for (uint32_t k = 0; k < (OTA_SECTOR_SIZE / sizeof(uint32_t)); k++) {
-                if (s_ota_copy_buf[k] != s_ota_verify_buf[k]) {
-                    diff = 1;
-                    break;
+    uint32_t off = 0u;
+    while (off < aligned_len) {
+        uint32_t rem = aligned_len - off;
+        bool block_erased = false;
+        if (((dst_addr + off) & (OTA_ALIGN_64K - 1u)) == 0u &&
+            rem >= OTA_ALIGN_64K && drv->erase_block != NULL) {
+            if (drv->set_chip_write_protect == NULL ||
+                drv->set_chip_write_protect(chip, false) == ESP_OK) {
+                if (drv->erase_block(chip, dst_addr + off) == ESP_OK) {
+                    block_erased = true;
                 }
             }
-            if (!diff) {
-                wrote_ok = 1;
+        }
+
+        uint32_t chunk = block_erased ? OTA_ALIGN_64K : OTA_SECTOR_SIZE;
+        uint32_t chunk_end = off + chunk;
+        int chunk_ok = 1;
+        while (off < chunk_end) {
+            if (!ota_iram_read_sector(chip, drv, src_addr + off, s_ota_copy_buf) ||
+                !ota_iram_program_verify_sector(chip, drv, dst_addr + off, !block_erased)) {
+                chunk_ok = 0;
                 break;
             }
+            off += OTA_SECTOR_SIZE;
         }
-        if (!wrote_ok) {
+        if (!chunk_ok) {
             break;
         }
+    }
+
+    if (drv->wait_idle && drv->timeout) {
+        (void)drv->wait_idle(chip, drv->timeout->idle_timeout);
     }
 
     /* 6) 复位外设并软重启；若全部成功则启动新版本，若极端硬件失败 Bootloader 自动回退原厂槽。 */
@@ -617,10 +875,13 @@ ota_iram_copy_and_reboot(uint32_t src_addr, uint32_t dst_addr,
 void __attribute__((noreturn)) mp_ota_apply_and_reboot(void)
 {
     uint32_t flash_size = 0;
+    uint8_t reason = MP_OTA_REASON_OK;
+    uint8_t flash_mb = 0;
     const esp_partition_t *run = validated_running_slot();
     if (!s_verified || !run || run->address != s_target_addr ||
-        !env_supports_self_ota(&flash_size)) {
-        ESP_LOGE(TAG, "ota apply aborted: invalid state");
+        !env_supports_self_ota(&flash_size, &reason, &flash_mb) ||
+        !esp_flash_default_chip || !esp_flash_default_chip->chip_drv) {
+        ESP_LOGE(TAG, "ota apply aborted: invalid state reason=%u", (unsigned)reason);
         esp_restart();
     }
 
@@ -631,16 +892,19 @@ void __attribute__((noreturn)) mp_ota_apply_and_reboot(void)
         esp_restart();
     }
 
-    /* 确保 ROM Flash 参数知晓整片 8 MiB 容量，避免访问 0x540000+ 时被 ROM 边界拦截。 */
-    if (g_rom_flashchip.chip_size < flash_size) {
-        (void)esp_rom_spiflash_config_param(g_rom_flashchip.device_id,
-                                            flash_size, 0x10000u,
-                                            OTA_SECTOR_SIZE, 0x100u, 0xFFFFu);
+    uint32_t expected_w0 = 0;
+    if (esp_flash_read(NULL, &expected_w0, MP_OTA_STAGE_DATA_ADDR,
+                       sizeof(expected_w0)) != ESP_OK ||
+        (expected_w0 & 0xFFu) != ESP_IMAGE_HEADER_MAGIC) {
+        ESP_LOGE(TAG, "ota apply aborted: staged header magic mismatch (0x%08x)",
+                 (unsigned)expected_w0);
+        esp_restart();
     }
 
     ESP_LOGI(TAG, "entering IRAM self-flasher: 0x%06x -> 0x%06x (%u B)",
              (unsigned)MP_OTA_STAGE_DATA_ADDR, (unsigned)s_target_addr,
              (unsigned)aligned_len);
 
-    ota_iram_copy_and_reboot(MP_OTA_STAGE_DATA_ADDR, s_target_addr, aligned_len);
+    ota_iram_copy_and_reboot(esp_flash_default_chip, MP_OTA_STAGE_DATA_ADDR,
+                             s_target_addr, aligned_len, expected_w0);
 }

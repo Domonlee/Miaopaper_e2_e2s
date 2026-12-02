@@ -22,11 +22,25 @@
 #define MP_OTA_MIN_BATT_PCT     20u         /* 未充电时最低允许电量百分比 */
 #define MP_OTA_PROTO_VER        1u
 
+/* 暂存区未就绪诊断原因码（随 0x50 扩展字节上报，兼容旧端）。 */
+typedef enum {
+    MP_OTA_REASON_OK = 0,
+    MP_OTA_REASON_BAD_SLOT = 1,
+    MP_OTA_REASON_SEC_OR_ENC = 2,
+    MP_OTA_REASON_FLASH_TOO_SMALL = 3,
+    MP_OTA_REASON_PART_OVERLAP = 4,
+    MP_OTA_REASON_FLASH_READ_ERR = 5,
+    MP_OTA_REASON_STAGE_NON_BLANK = 6,
+} mp_ota_stage_reason_t;
+
 /* 0x50 只读信息查询返回体。 */
 typedef struct {
     uint8_t running_slot;       /* 0=ota_0, 1=ota_1, 0xFF=未知 */
     uint8_t stage_ok;           /* 1=暂存区与运行环境满足原地更新前提 */
     uint8_t other_is_stock;     /* 1=另一槽检测到有效官方原厂固件 */
+    uint8_t stage_reason;       /* mp_ota_stage_reason_t 失败细粒度原因码 */
+    uint8_t flash_mb;           /* 实测 Flash 容量（MiB），未知为 0 */
+    uint8_t stage_head[4];      /* 非空首非 FF 字或重叠分区大端地址 */
     uint32_t max_size;          /* 允许写入的最大镜像字节数 */
     char project[32];           /* 当前运行固件 project_name */
     char version[32];           /* 当前运行固件 version */

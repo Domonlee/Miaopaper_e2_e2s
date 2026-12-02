@@ -34,13 +34,13 @@
 #define MP_BLE_LOCK_OFF_MS 120000u
 #define MP_BLE_IDLE_OFF_MS 600000u
 
-/* 锁屏解锁与深睡唤醒：浅锁屏与深睡锁屏统一要求按住确认键 ○ 满 1 秒即刻唤醒（无需松手）。
- * 深睡冷启动 ROM+Bootloader 校验与 RTC 校准耗时约 420~480 ms，故 early_wake_check
- * 内再持续确认 MP_WAKE_HOLD_MS (540 ms)，使用户总按住体感精确对齐 1.0 秒。 */
+/* 锁屏解锁与深睡唤醒：浅锁屏与深睡锁屏统一要求按住确认键 ○ 即可快速唤醒（无需松手）。
+ * 深睡冷启动 ROM+Bootloader 校验与 512 周期 RTC 校准已流逝约 380~480 ms，故 early_wake_check
+ * 内再持续确认 MP_WAKE_HOLD_MS (240 ms)，既拦截口袋瞬态误触又避免长按 0.8~1 秒松手被踢回深睡。 */
 #define MP_LOCK_UNLOCK_MS 1000u
 #define MP_LOCK_SLEEP_GRACE_MS 10000u
 #define MP_LOCK_SLEEP_AFTER_BLE_MS 2000u
-#define MP_WAKE_HOLD_MS 540u
+#define MP_WAKE_HOLD_MS 240u
 
 /* 低电关机门限：未充电且电量 < 3% 时全刷空电池提示屏并进入 deep sleep。 */
 #define MP_LOW_BATT_SHUTDOWN_PCT 3u
@@ -50,6 +50,11 @@
 
 /* 进度落盘节流：翻页只写 RAM，空闲满 2 s / 关书 / 锁屏 / MENU 才 fsync。 */
 #define MP_POS_FLUSH_MS 2000u
+
+/* 阅读时间统计单页活跃上限（秒）：
+ * 基于硬件单调毫秒时钟并与系统墙钟完全隔离；同页连续停留超过 2 分钟未翻页即自动
+ * 暂停累计，防止长期挂机、蓝牙阻断锁屏或异常时钟跳变虚增阅读时长。 */
+#define MP_READ_PAGE_MAX_S 120u
 
 typedef struct {
     /* 屏幕 */
@@ -120,6 +125,12 @@ void mp_app_early_wake_check(void);
 
 /* 标记 main.c 已成功完成 mp_store_init()，让 mp_app_boot() 跳过重复读盘并在消费后清零。 */
 void mp_app_mark_store_ready(void);
+
+/* 记录本机硬件是否确认未焊外部 32.768 kHz 晶振，供跨深睡短按误触重睡维持 RC_FAST_D256。 */
+void mp_app_set_no_xtal32k(bool no_xtal);
+
+/* 查询跨深睡 RTC 状态是否已确认本机无外部 32.768 kHz 晶振，用于跳过冗余晶振起振等待。 */
+bool mp_app_known_no_xtal32k(void);
 
 /* 由 main.c 在初始化完 display/storage/mp_store/input/power/mp_ble 后调用，
  * 永不返回。循环顺序见文件头。 */

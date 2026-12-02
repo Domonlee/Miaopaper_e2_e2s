@@ -56,7 +56,7 @@
                                      * 一块外必须回满 160；需要 MTU>=166。 */
 #define MP_BLE_FONT_BYTES 261696u   /* 87*94*32 */
 #define MP_BLE_NOTIFY_STEP 256u     /* 0x11/0x17 每累计 256 B 回一次水位 */
-#define MP_BLE_ADV_ITVL 480         /* 480 × 0.625 ms = 300 ms，兼顾重开后秒扫与省电 */
+#define MP_BLE_ADV_ITVL 160         /* 160 × 0.625 ms = 100 ms，兼顾重开后秒扫与手机被动扫描发现率 */
 
 /* 广播里的 0x181A Service Data（对应 ble.c:58-65 的 18 B 数组）：
  *   AD 长度字节 = 16（type 1 + UUID 2 + 13 B 载荷）
@@ -64,9 +64,8 @@
 #define MP_BLE_ADV_SVC_AD_LEN 16
 #define MP_BLE_ADV_SVC_PAYLOAD 13
 
-/* 收包队列：web 的发送窗口是 min(8192, 24×243)=5832 B ≈ 24 包；
- * 队列必须留 ≥2 倍余量，否则 7.5 ms 连接间隔下必丢包（PORT_SPEC §7.4）。 */
-#define MP_BLE_REQ_QUEUE 48
+/* 收包队列：支持 8 KiB 大窗口突发（约 34 包）并留足余量，防止高吞吐下丢包。 */
+#define MP_BLE_REQ_QUEUE 64
 
 /* ------------------------------------------------------------------ *
  * opcode（全部来自 ebook_ble.c 的 switch：0x10..0x44 才能到应用层）

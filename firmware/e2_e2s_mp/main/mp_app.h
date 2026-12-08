@@ -56,6 +56,25 @@
  * 暂停累计，防止长期挂机、蓝牙阻断锁屏或异常时钟跳变虚增阅读时长。 */
 #define MP_READ_PAGE_MAX_S 120u
 
+/* 番茄时钟参数：25 分钟专注 + 5 分钟短休息，每完成 4 轮进入 15 分钟长休息。 */
+#define MP_POMO_FOCUS_SEC (25u * 60u)
+#define MP_POMO_SHORT_SEC (5u * 60u)
+#define MP_POMO_LONG_SEC  (15u * 60u)
+#define MP_POMO_ROUNDS    4u
+
+typedef enum {
+    MP_POMO_PHASE_FOCUS = 0,
+    MP_POMO_PHASE_SHORT_BREAK = 1,
+    MP_POMO_PHASE_LONG_BREAK = 2,
+} mp_pomo_phase_t;
+
+typedef enum {
+    MP_POMO_IDLE = 0,
+    MP_POMO_RUNNING = 1,
+    MP_POMO_PAUSED = 2,
+    MP_POMO_DONE = 3,
+} mp_pomo_status_t;
+
 typedef struct {
     /* 屏幕 */
     uint8_t screen;                 /* mp_screen_t */
@@ -114,6 +133,17 @@ typedef struct {
     uint32_t ble_off_ms;            /* 最近一次关闭蓝牙时刻（用于锁屏关蓝牙后进深睡宽限） */
     uint32_t last_pkt_ms;           /* 最近一次 BLE 上传数据；60 s 无包 -> abort */
     uint32_t debug_until_ms;        /* DEBUG 自动退出时刻（0 = 不在 debug） */
+
+    /* 番茄时钟 */
+    uint8_t pomo_phase;             /* mp_pomo_phase_t */
+    uint8_t pomo_status;            /* mp_pomo_status_t */
+    uint8_t pomo_round;             /* 1..MP_POMO_ROUNDS */
+    uint8_t pomo_return_screen;     /* 进入前页面（CLOCK / SETTINGS） */
+    uint16_t pomo_remain_sec;       /* 当前阶段剩余秒数 */
+    uint8_t pomo_drawn_min;         /* 上次刷新时显示的分钟数 */
+    uint8_t pomo_blink_rem;         /* 结束提示背光闪烁剩余半周期数 */
+    uint32_t pomo_last_ms;          /* 上次扣减剩余秒数的时刻 */
+    uint32_t pomo_blink_ms;         /* 背光闪烁下一次切换时刻 */
 } mp_app_state_t;
 
 extern mp_app_state_t mp_app_state;

@@ -366,6 +366,12 @@ void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st)
     mp_ui_text_center(fb, 54, buf);
 }
 
+void mp_ui_pomodoro(uint8_t *fb, const mp_ui_state_t *st)
+{
+    (void)fb;
+    (void)st;
+}
+
 /* ------------------------------------------------------------------ *
  * Entry point
  * ------------------------------------------------------------------ */
@@ -411,6 +417,9 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
         break;
     case MP_SCREEN_READ_STATS:
         mp_ui_read_stats(fb, st);
+        break;
+    case MP_SCREEN_POMODORO:
+        mp_ui_pomodoro(fb, st);
         break;
     case MP_SCREEN_EMPTY:
     case MP_SCREEN_TOC_EMPTY:

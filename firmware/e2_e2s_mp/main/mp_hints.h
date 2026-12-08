@@ -82,6 +82,7 @@ extern const uint8_t mp_keycap_bits[MP_HINT_KEY_COUNT][MP_KEYCAP_H * 2];
  *   LOW_BATT   : 空（整屏提示）
  * 返回值 = 组数（0..MP_HINT_MAX）。 */
 uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out);
+uint8_t mp_hints_for_state(const mp_ui_state_t *st, mp_hint_set_t *out);
 
 /* 实际横向跨度（首组左端到末组右端）；总宽超过 MP_HINT_MAX_W(=234) 即丢弃尾组。 */
 int mp_hints_width(const mp_hint_set_t *s);

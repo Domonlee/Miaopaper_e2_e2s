@@ -1826,6 +1826,77 @@ void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st)
 }
 
 /* ------------------------------------------------------------------ *
+ * POMODORO
+ * ------------------------------------------------------------------ */
+void mp_ui_pomodoro(uint8_t *fb, const mp_ui_state_t *st)
+{
+    if (!fb || !st) {
+        return;
+    }
+
+    char t[12];
+    unsigned mins = (unsigned)st->pomo_remain_min;
+    if (mins > 99u) {
+        mins = 99u;
+    }
+    if (st->pomo_status == 3u) {
+        mins = 0u;
+    }
+    snprintf(t, sizeof t, "%02u:00", mins);
+
+    int tw = mp_gfx_width(&Inter_Clock_66, t);
+    int tx = (MP_FB_W - tw) / 2;
+    mp_gfx_text(fb, &Inter_Clock_66, ui_max(tx, 0), 72, t);
+
+    const char *label = "准备就绪";
+    if (st->pomo_status == 1u) {
+        label = (st->pomo_phase == 0u) ? "专注中" : "休息中";
+    } else if (st->pomo_status == 2u) {
+        label = "已暂停";
+    } else if (st->pomo_status == 3u) {
+        label = (st->pomo_phase == 0u) ? "专注完成" : "休息结束";
+    }
+
+    const int dot_sz = 10;
+    const int dot_gap = 6;
+    const int dots_w = 4 * dot_sz + 3 * dot_gap;
+    int lw = mp_ui_text_w(label);
+    const int gap = 10;
+    int total_w = dots_w + gap + lw;
+    int x = (MP_FB_W - total_w) / 2;
+    if (x < MP_CONTENT_X) {
+        x = MP_CONTENT_X;
+    }
+
+    uint8_t round = st->pomo_round;
+    if (round < 1u) {
+        round = 1u;
+    } else if (round > 4u) {
+        round = 4u;
+    }
+    uint8_t done_cnt = (uint8_t)(round - 1u);
+    if (st->pomo_phase != 0u || st->pomo_status == 3u) {
+        done_cnt = round;
+    }
+
+    for (uint8_t i = 0; i < 4u; i++) {
+        int dx = x + (int)i * (dot_sz + dot_gap);
+        int dy = 83;
+        if (i < done_cnt) {
+            ui_rrect_fill(fb, dx, dy, dot_sz, dot_sz, 1);
+        } else {
+            ui_rrect_frame(fb, dx, dy, dot_sz, dot_sz, 1);
+            if (st->pomo_phase == 0u && i == (uint8_t)(round - 1u) &&
+                (st->pomo_status == 1u || st->pomo_status == 2u)) {
+                gfx_rect(fb, dx + 3, dy + 3, 4, 4, 1);
+            }
+        }
+    }
+
+    mp_ui_text(fb, x + dots_w + gap, 80, label, lw);
+}
+
+/* ------------------------------------------------------------------ *
  * 文本工具
  * ------------------------------------------------------------------ */
 int mp_ui_text_w(const char *utf8)
@@ -1974,6 +2045,9 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
     case MP_SCREEN_READ_STATS:
         mp_ui_read_stats(fb, st);
         break;
+    case MP_SCREEN_POMODORO:
+        mp_ui_pomodoro(fb, st);
+        break;
     case MP_SCREEN_EMPTY:
     case MP_SCREEN_TOC_EMPTY:
     case MP_SCREEN_ERROR:
@@ -1989,7 +2063,7 @@ void mp_ui_render(const mp_ui_state_t *st, uint8_t *fb)
 
     if (!st->hide_hints) {
         mp_hint_set_t hints;
-        mp_hints_for((mp_screen_t)st->screen, &hints);
+        mp_hints_for_state(st, &hints);
         mp_hints_draw(fb, &hints);
     }
 

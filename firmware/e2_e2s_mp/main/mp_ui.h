@@ -173,6 +173,7 @@ typedef enum {
     MP_SCREEN_BACKLIGHT,  /* 背光设置页（4 档滑条 + 快捷手势说明） */
     MP_SCREEN_LOW_BATT,   /* 电池空自动关机提示页（无状态栏/底栏） */
     MP_SCREEN_READ_STATS, /* 阅读统计页（累计阅读分钟与字数，支持长按重置） */
+    MP_SCREEN_POMODORO,   /* 番茄时钟页（25m 专注 / 5m 短休 / 15m 长休） */
     MP_SCREEN_COUNT
 } mp_screen_t;
 
@@ -277,6 +278,12 @@ typedef struct {
     /* --- charging popup --- */
     uint8_t charge_popup;       /* 1 = 居中叠加充电提示浮窗（插入充电器 5 秒自动消失） */
 
+    /* --- pomodoro --- */
+    uint8_t pomo_phase;         /* 0=专注(25m) 1=短休(5m) 2=长休(15m) */
+    uint8_t pomo_status;        /* 0=就绪 1=运行中 2=已暂停 3=阶段完成 */
+    uint8_t pomo_round;         /* 当前轮次 1..4 */
+    uint8_t pomo_remain_min;    /* 剩余分钟数 0..25 */
+
     /* 1 = 不画底栏（恢复成功页 / 时间设置完成页）。 */
     uint8_t hide_hints;
 } mp_ui_state_t;
@@ -325,6 +332,7 @@ void mp_ui_backlight_popup(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_charge_popup(uint8_t *fb, const mp_ui_state_t *st);
 void mp_ui_low_batt(uint8_t *fb);
 void mp_ui_read_stats(uint8_t *fb, const mp_ui_state_t *st);
+void mp_ui_pomodoro(uint8_t *fb, const mp_ui_state_t *st);
 
 /* ------------------------------------------------------------------ *
  * 文本工具

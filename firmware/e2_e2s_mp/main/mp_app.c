@@ -795,6 +795,7 @@ typedef enum {
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
     SET_ITEM_READ_STATS,
+    SET_ITEM_POMODORO,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
     SET_ITEM_COUNT,
@@ -803,7 +804,7 @@ typedef enum {
 _Static_assert((size_t)SET_ITEM_COUNT <= sizeof(s_buf_set) / sizeof(s_buf_set[0]),
                "s_buf_set capacity mismatch");
 
-/* 有背光（E2S）：9 行。 */
+/* 有背光（E2S）：10 行。 */
 static const uint8_t k_set_items_bl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
@@ -812,11 +813,12 @@ static const uint8_t k_set_items_bl[] = {
     SET_ITEM_BACKLIGHT,
     SET_ITEM_TIME,
     SET_ITEM_READ_STATS,
+    SET_ITEM_POMODORO,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
 };
 
-/* 无背光（E2）：8 行，隐藏背光项。 */
+/* 无背光（E2）：9 行，隐藏背光项。 */
 static const uint8_t k_set_items_nobl[] = {
     SET_ITEM_BLE,
     SET_ITEM_SLEEP,
@@ -824,6 +826,7 @@ static const uint8_t k_set_items_nobl[] = {
     SET_ITEM_READ_DIR,
     SET_ITEM_TIME,
     SET_ITEM_READ_STATS,
+    SET_ITEM_POMODORO,
     SET_ITEM_ABOUT,
     SET_ITEM_RESTORE,
 };
@@ -912,6 +915,10 @@ static void settings_fill(mp_ui_state_t *v, const uint8_t *items, uint8_t count)
             break;
         case SET_ITEM_READ_STATS:
             r->label = "阅读统计";
+            r->kind = MP_ROW_ACTION;
+            break;
+        case SET_ITEM_POMODORO:
+            r->label = "番茄时钟";
             r->kind = MP_ROW_ACTION;
             break;
         case SET_ITEM_ABOUT:
@@ -1271,6 +1278,34 @@ static void view_backlight(mp_ui_state_t *v)
     v->mid = NULL;
 }
 
+static char s_pomo_mid[24];
+
+static void view_pomodoro(mp_ui_state_t *v)
+{
+    static const char *const k_phase_names[3] = {
+        "专注", "短休", "长休"
+    };
+    uint8_t phase = mp_app_state.pomo_phase;
+    if (phase > MP_POMO_PHASE_LONG_BREAK) {
+        phase = MP_POMO_PHASE_FOCUS;
+    }
+    uint8_t round = mp_app_state.pomo_round;
+    if (round < 1u || round > MP_POMO_ROUNDS) {
+        round = 1u;
+    }
+    snprintf(s_pomo_mid, sizeof s_pomo_mid, "%s %u/%u",
+             k_phase_names[phase], (unsigned)round, (unsigned)MP_POMO_ROUNDS);
+
+    v->left.text = "番茄时钟";
+    v->left.enc = MP_STR_UTF8;
+    v->mid = s_pomo_mid;
+    v->time_valid = 0;
+    v->pomo_phase = phase;
+    v->pomo_status = mp_app_state.pomo_status;
+    v->pomo_round = round;
+    v->pomo_remain_min = mp_app_state.pomo_drawn_min;
+}
+
 bool mp_app_view(mp_ui_state_t *out)
 {
     if (!out) {
@@ -1334,6 +1369,9 @@ bool mp_app_view(mp_ui_state_t *out)
         break;
     case MP_SCREEN_READ_STATS:
         view_read_stats(out);
+        break;
+    case MP_SCREEN_POMODORO:
+        view_pomodoro(out);
         break;
     case MP_SCREEN_LOW_BATT:
         out->time_valid = 0;
@@ -2627,6 +2665,8 @@ static void settings_step(int dir)
     mp_app_state.set_sel = (uint8_t)(((int)sel + dir + (int)count) % (int)count);
 }
 
+static void pomo_enter(uint8_t return_screen);
+
 static void settings_activate(void)
 {
     uint8_t count = 0;
@@ -2703,6 +2743,9 @@ static void settings_activate(void)
     case SET_ITEM_READ_STATS:
         go_screen(MP_SCREEN_READ_STATS, 0);
         break;
+    case SET_ITEM_POMODORO:
+        pomo_enter(MP_SCREEN_SETTINGS);
+        break;
     case SET_ITEM_ABOUT:
         go_screen(MP_SCREEN_ABOUT, 0);
         break;
@@ -2711,6 +2754,202 @@ static void settings_activate(void)
         break;
     default:
         break;
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * 番茄时钟状态机（25m 专注 / 5m 短休 / 4 轮后 15m 长休）
+ * ------------------------------------------------------------------ */
+static uint16_t pomo_phase_sec(uint8_t phase)
+{
+    if (phase == MP_POMO_PHASE_SHORT_BREAK) {
+        return MP_POMO_SHORT_SEC;
+    }
+    if (phase == MP_POMO_PHASE_LONG_BREAK) {
+        return MP_POMO_LONG_SEC;
+    }
+    return MP_POMO_FOCUS_SEC;
+}
+
+static uint8_t pomo_calc_min(uint16_t remain_sec)
+{
+    if (remain_sec == 0u) {
+        return 0u;
+    }
+    return (uint8_t)((remain_sec + 59u) / 60u);
+}
+
+static void pomo_blink_stop(void)
+{
+    if (mp_app_state.pomo_blink_rem > 0u) {
+        mp_app_state.pomo_blink_rem = 0u;
+        mp_app_state.pomo_blink_ms = 0u;
+        if (mp_app_state.has_backlight) {
+            (void)mp_backlight_set(mp_settings.backlight_level);
+        }
+    }
+}
+
+static void pomo_blink_start(uint32_t now)
+{
+    if (!mp_app_state.has_backlight) {
+        return;
+    }
+    mp_app_state.pomo_blink_rem = 6u; /* 3 次亮/灭切换 */
+    mp_app_state.pomo_blink_ms = now;
+    uint8_t pulse_lv = (mp_settings.backlight_level == 0u) ? 2u : 0u;
+    (void)mp_backlight_set(pulse_lv);
+}
+
+static void pomo_blink_poll(uint32_t now)
+{
+    if (mp_app_state.pomo_blink_rem == 0u || !mp_app_state.has_backlight) {
+        return;
+    }
+    if ((int32_t)(now - mp_app_state.pomo_blink_ms) < 0) {
+        return;
+    }
+    mp_app_state.pomo_blink_rem--;
+    if (mp_app_state.pomo_blink_rem == 0u) {
+        (void)mp_backlight_set(mp_settings.backlight_level);
+        mp_app_state.pomo_blink_ms = 0u;
+        return;
+    }
+    uint8_t on_lv = (mp_settings.backlight_level == 0u) ? 2u : mp_settings.backlight_level;
+    uint8_t off_lv = (mp_settings.backlight_level == 0u) ? 0u : 0u;
+    uint8_t lv = (mp_app_state.pomo_blink_rem & 1u) ? on_lv : off_lv;
+    (void)mp_backlight_set(lv);
+    mp_app_state.pomo_blink_ms = now + 180u;
+}
+
+static void pomo_notify_done(uint32_t now)
+{
+    /* 全刷提示页 + E2S 背光闪烁；预留音频提示钩子（待补充 ES8311 I2S 引脚后接入）。 */
+    pomo_blink_start(now);
+    if (mp_app_state.screen == MP_SCREEN_POMODORO) {
+        scene_commit(1);
+    } else {
+        go_screen(MP_SCREEN_POMODORO, 1);
+    }
+}
+
+static void pomo_enter(uint8_t return_screen)
+{
+    pomo_blink_stop();
+    mp_app_state.pomo_return_screen = return_screen;
+    if (mp_app_state.pomo_round == 0u) {
+        mp_app_state.pomo_phase = MP_POMO_PHASE_FOCUS;
+        mp_app_state.pomo_status = MP_POMO_IDLE;
+        mp_app_state.pomo_round = 1u;
+        mp_app_state.pomo_remain_sec = MP_POMO_FOCUS_SEC;
+        mp_app_state.pomo_drawn_min = pomo_calc_min(MP_POMO_FOCUS_SEC);
+    } else if (mp_app_state.pomo_status == MP_POMO_RUNNING) {
+        mp_app_state.pomo_drawn_min = pomo_calc_min(mp_app_state.pomo_remain_sec);
+    }
+    go_screen(MP_SCREEN_POMODORO, 0);
+}
+
+static void pomo_advance_phase(uint8_t start_now, uint32_t now)
+{
+    pomo_blink_stop();
+    if (mp_app_state.pomo_phase == MP_POMO_PHASE_FOCUS) {
+        if (mp_app_state.pomo_round >= MP_POMO_ROUNDS) {
+            mp_app_state.pomo_phase = MP_POMO_PHASE_LONG_BREAK;
+        } else {
+            mp_app_state.pomo_phase = MP_POMO_PHASE_SHORT_BREAK;
+        }
+    } else if (mp_app_state.pomo_phase == MP_POMO_PHASE_SHORT_BREAK) {
+        if (mp_app_state.pomo_round < MP_POMO_ROUNDS) {
+            mp_app_state.pomo_round++;
+        }
+        mp_app_state.pomo_phase = MP_POMO_PHASE_FOCUS;
+    } else {
+        mp_app_state.pomo_round = 1u;
+        mp_app_state.pomo_phase = MP_POMO_PHASE_FOCUS;
+    }
+    mp_app_state.pomo_remain_sec = pomo_phase_sec(mp_app_state.pomo_phase);
+    mp_app_state.pomo_drawn_min = pomo_calc_min(mp_app_state.pomo_remain_sec);
+    mp_app_state.pomo_status = start_now ? MP_POMO_RUNNING : MP_POMO_IDLE;
+    mp_app_state.pomo_last_ms = now;
+}
+
+static void pomo_step_phase(int dir)
+{
+    if (mp_app_state.pomo_status != MP_POMO_IDLE &&
+        mp_app_state.pomo_status != MP_POMO_PAUSED) {
+        return;
+    }
+    pomo_blink_stop();
+    int p = ((int)mp_app_state.pomo_phase + dir + 3) % 3;
+    mp_app_state.pomo_phase = (uint8_t)p;
+    mp_app_state.pomo_status = MP_POMO_IDLE;
+    mp_app_state.pomo_remain_sec = pomo_phase_sec(mp_app_state.pomo_phase);
+    mp_app_state.pomo_drawn_min = pomo_calc_min(mp_app_state.pomo_remain_sec);
+    page_commit();
+}
+
+static void pomo_tick(uint32_t now)
+{
+    if (mp_app_state.pomo_status != MP_POMO_RUNNING) {
+        return;
+    }
+    uint32_t elapsed_ms = (uint32_t)(now - mp_app_state.pomo_last_ms);
+    uint32_t elapsed_s = elapsed_ms / 1000u;
+    if (elapsed_s == 0u) {
+        return;
+    }
+    mp_app_state.pomo_last_ms += elapsed_s * 1000u;
+    if (elapsed_s >= mp_app_state.pomo_remain_sec) {
+        mp_app_state.pomo_remain_sec = 0u;
+        mp_app_state.pomo_status = MP_POMO_DONE;
+        mp_app_state.pomo_drawn_min = 0u;
+        pomo_notify_done(now);
+        return;
+    }
+    mp_app_state.pomo_remain_sec =
+        (uint16_t)(mp_app_state.pomo_remain_sec - (uint16_t)elapsed_s);
+    uint8_t cur_min = pomo_calc_min(mp_app_state.pomo_remain_sec);
+    if (cur_min != mp_app_state.pomo_drawn_min) {
+        mp_app_state.pomo_drawn_min = cur_min;
+        if (mp_app_state.screen == MP_SCREEN_POMODORO) {
+            page_commit();
+        }
+    }
+}
+
+static void pomo_toggle(uint32_t now)
+{
+    pomo_blink_stop();
+    if (mp_app_state.pomo_status == MP_POMO_IDLE ||
+        mp_app_state.pomo_status == MP_POMO_PAUSED) {
+        mp_app_state.pomo_status = MP_POMO_RUNNING;
+        mp_app_state.pomo_last_ms = now;
+        page_commit();
+    } else if (mp_app_state.pomo_status == MP_POMO_RUNNING) {
+        pomo_tick(now);
+        if (mp_app_state.pomo_status == MP_POMO_RUNNING) {
+            mp_app_state.pomo_status = MP_POMO_PAUSED;
+            page_commit();
+        }
+    } else if (mp_app_state.pomo_status == MP_POMO_DONE) {
+        pomo_advance_phase(1u, now);
+        scene_commit(0);
+    }
+}
+
+static void pomo_exit(void)
+{
+    pomo_blink_stop();
+    if (mp_app_state.pomo_status == MP_POMO_RUNNING) {
+        pomo_tick(now_ms());
+        if (mp_app_state.pomo_status == MP_POMO_RUNNING) {
+            mp_app_state.pomo_status = MP_POMO_PAUSED;
+        }
+    }
+    if (mp_app_state.pomo_return_screen == MP_SCREEN_SETTINGS) {
+        go_screen(MP_SCREEN_SETTINGS, 0);
+    } else {
+        open_clock(0);
     }
 }
 
@@ -2812,6 +3051,9 @@ static void ok_single_action(uint32_t now)
         break;
     case MP_SCREEN_READ_STATS:
         break;
+    case MP_SCREEN_POMODORO:
+        pomo_toggle(now);
+        break;
     case MP_SCREEN_DELETE:
     case MP_SCREEN_TIME_DONE:
     case MP_SCREEN_LOW_BATT:
@@ -2898,6 +3140,8 @@ static void on_click(uint8_t key, uint32_t now)
             open_settings();
         } else if (key == MP_KEY_RIGHT) {
             open_select();
+        } else if (key == MP_KEY_CANCEL) {
+            pomo_enter(MP_SCREEN_CLOCK);
         } else if (key == MP_KEY_MENU) {
             manual_full();
         }
@@ -3022,6 +3266,18 @@ static void on_click(uint8_t key, uint32_t now)
     case MP_SCREEN_READ_STATS:
         if (key == MP_KEY_CANCEL) {
             go_screen(MP_SCREEN_SETTINGS, 0);
+        } else if (key == MP_KEY_MENU) {
+            manual_full();
+        }
+        break;
+
+    case MP_SCREEN_POMODORO:
+        if (key == MP_KEY_LEFT) {
+            pomo_step_phase(-1);
+        } else if (key == MP_KEY_RIGHT) {
+            pomo_step_phase(1);
+        } else if (key == MP_KEY_CANCEL) {
+            pomo_exit();
         } else if (key == MP_KEY_MENU) {
             manual_full();
         }
@@ -3176,6 +3432,14 @@ static void on_long(uint8_t key, uint32_t now)
     case MP_SCREEN_READ_STATS:
         if (key == MP_KEY_CANCEL) {
             go_screen(MP_SCREEN_SETTINGS, 0);
+        } else if (key == MP_KEY_MENU) {
+            bl_popup_open();
+        }
+        break;
+
+    case MP_SCREEN_POMODORO:
+        if (key == MP_KEY_CANCEL) {
+            pomo_exit();
         } else if (key == MP_KEY_MENU) {
             bl_popup_open();
         }
@@ -4584,6 +4848,10 @@ static uint8_t auto_lock_blocked(void)
         mp_app_state.screen == MP_SCREEN_LOW_BATT) {
         return 1;
     }
+    if (mp_app_state.screen == MP_SCREEN_POMODORO &&
+        mp_app_state.pomo_status == MP_POMO_RUNNING) {
+        return 1;
+    }
     if (mp_app_state.debug_mode || mp_app_state.uploading ||
         mp_app_state.charge_popup || mp_app_state.bl_popup) {
         return 1;
@@ -4857,6 +5125,8 @@ void mp_app_tick(uint32_t now)
 
     take_pending_time(now);
     time_update(now);
+    pomo_tick(now);
+    pomo_blink_poll(now);
 
     /* 上传期间不采样（power_sample 阻塞 ≥120 ms，会挤掉收包预算，§5.5）。 */
     if (!mp_app_state.uploading) {
@@ -5194,6 +5464,26 @@ static uint32_t app_next_wait_ms(uint32_t now)
         if (rem_ms < wait) {
             wait = rem_ms;
         }
+    }
+    if (mp_app_state.screen == MP_SCREEN_POMODORO &&
+        mp_app_state.pomo_status == MP_POMO_RUNNING &&
+        !mp_app_state.uploading && !mp_app_state.debug_mode) {
+        uint32_t sub_ms = (uint32_t)(now - mp_app_state.pomo_last_ms);
+        uint32_t sec_to_next = (uint32_t)(mp_app_state.pomo_remain_sec % 60u);
+        if (sec_to_next == 0u) {
+            sec_to_next = 60u;
+        }
+        if (mp_app_state.pomo_remain_sec < sec_to_next) {
+            sec_to_next = mp_app_state.pomo_remain_sec;
+        }
+        uint32_t target_ms = sec_to_next * 1000u;
+        uint32_t rem_ms = (sub_ms < target_ms) ? (target_ms - sub_ms + 25u) : 25u;
+        if (rem_ms < wait) {
+            wait = rem_ms;
+        }
+    }
+    if (mp_app_state.pomo_blink_rem > 0u && mp_app_state.has_backlight) {
+        min_wait_until(&wait, now, mp_app_state.pomo_blink_ms);
     }
     if (!auto_lock_blocked()) {
         uint8_t idx = mp_settings.sleep_timeout_idx;

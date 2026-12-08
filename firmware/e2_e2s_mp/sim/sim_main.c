@@ -139,6 +139,42 @@ static void fx_read_stats(mp_ui_state_t *st)
     st->read_chars = 36800;
 }
 
+static void fx_pomodoro_idle(mp_ui_state_t *st)
+{
+    base_state(st, MP_SCREEN_POMODORO);
+    left_text(st, "番茄时钟", MP_STR_UTF8);
+    st->mid = "专注 1/4";
+    st->time_valid = 0;
+    st->pomo_phase = 0;
+    st->pomo_status = 0;
+    st->pomo_round = 1;
+    st->pomo_remain_min = 25;
+}
+
+static void fx_pomodoro_focus(mp_ui_state_t *st)
+{
+    base_state(st, MP_SCREEN_POMODORO);
+    left_text(st, "番茄时钟", MP_STR_UTF8);
+    st->mid = "专注 2/4";
+    st->time_valid = 0;
+    st->pomo_phase = 0;
+    st->pomo_status = 1;
+    st->pomo_round = 2;
+    st->pomo_remain_min = 18;
+}
+
+static void fx_pomodoro_done(mp_ui_state_t *st)
+{
+    base_state(st, MP_SCREEN_POMODORO);
+    left_text(st, "番茄时钟", MP_STR_UTF8);
+    st->mid = "专注 4/4";
+    st->time_valid = 0;
+    st->pomo_phase = 0;
+    st->pomo_status = 3;
+    st->pomo_round = 4;
+    st->pomo_remain_min = 0;
+}
+
 static void fx_backlight_popup(mp_ui_state_t *st)
 {
     read_common(st, 2, MP_ENC_GB2312, 0);
@@ -459,6 +495,9 @@ static const fixture_t k_fixtures[] = {
     { "settings_e2",     MP_SCREEN_SETTINGS, 0,           fx_settings_e2 },
     { "backlight",       MP_SCREEN_BACKLIGHT, 0,          fx_backlight },
     { "read_stats",      MP_SCREEN_READ_STATS, 0,         fx_read_stats },
+    { "pomodoro_idle",   MP_SCREEN_POMODORO,   0,         fx_pomodoro_idle },
+    { "pomodoro_focus",  MP_SCREEN_POMODORO,   0,         fx_pomodoro_focus },
+    { "pomodoro_done",   MP_SCREEN_POMODORO,   0,         fx_pomodoro_done },
     { "backlight_popup", MP_SCREEN_READ,      0,          fx_backlight_popup },
     { "charge_popup",    MP_SCREEN_READ,      0,          fx_charge_popup },
     { "book_info",       MP_SCREEN_BOOK_INFO, 0,          fx_book_info },

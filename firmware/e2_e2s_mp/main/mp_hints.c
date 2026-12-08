@@ -138,6 +138,12 @@ static const char TXT_NEXT[] = "下一步";
 static const char TXT_JUMP[] = "跳转";
 static const char TXT_DELETE[] = "删除";
 static const char TXT_RESET[] = "重置";
+static const char TXT_POMO[] = "番茄";
+static const char TXT_START[] = "开始";
+static const char TXT_PAUSE[] = "暂停";
+static const char TXT_RESUME[] = "继续";
+static const char TXT_SWITCH[] = "切换";
+static const char TXT_EXIT[] = "退出";
 
 /* ------------------------------------------------------------------ *
  * 逐屏表（PORT_SPEC §2.5 冻结）
@@ -145,6 +151,7 @@ static const char TXT_RESET[] = "重置";
 static const mp_hint_item_t HINT_CLOCK[] = {
     {1, {MP_HINT_PREV, MP_HINT_PREV}, NULL, TXT_SETTINGS},
     {1, {MP_HINT_NEXT, MP_HINT_NEXT}, NULL, TXT_LIBRARY},
+    {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_POMO},
 };
 
 static const mp_hint_item_t HINT_SELECT[] = {
@@ -220,6 +227,22 @@ static const mp_hint_item_t HINT_READ_STATS[2] = {
     {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_BACK},
 };
 
+static const mp_hint_item_t HINT_POMODORO_IDLE[] = {
+    {1, {MP_HINT_OK, MP_HINT_OK}, NULL, TXT_START},
+    {2, {MP_HINT_PREV, MP_HINT_NEXT}, NULL, TXT_SWITCH},
+    {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_BACK},
+};
+
+static const mp_hint_item_t HINT_POMODORO_RUN[] = {
+    {1, {MP_HINT_OK, MP_HINT_OK}, NULL, TXT_PAUSE},
+    {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_EXIT},
+};
+
+static const mp_hint_item_t HINT_POMODORO_DONE[] = {
+    {1, {MP_HINT_OK, MP_HINT_OK}, NULL, TXT_RESUME},
+    {1, {MP_HINT_MENU, MP_HINT_MENU}, NULL, TXT_EXIT},
+};
+
 static void set_items(mp_hint_set_t *out, const mp_hint_item_t *items,
                       uint8_t n)
 {
@@ -241,7 +264,7 @@ uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out)
 
     switch (screen) {
     case MP_SCREEN_CLOCK:
-        set_items(out, HINT_CLOCK, 2);
+        set_items(out, HINT_CLOCK, 3);
         break;
     case MP_SCREEN_SELECT:
     case MP_SCREEN_TOC:
@@ -284,6 +307,9 @@ uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out)
     case MP_SCREEN_READ_STATS:
         set_items(out, HINT_READ_STATS, 2);
         break;
+    case MP_SCREEN_POMODORO:
+        set_items(out, HINT_POMODORO_IDLE, 3);
+        break;
     case MP_SCREEN_READ:      /* 底栏位置被 5 行正文 + 2 px 进度条占满 */
     case MP_SCREEN_TIME_DONE: /* 过渡页不叠提示 */
     case MP_SCREEN_LOCK:      /* 锁图不叠字；兜底页的提示由 mp_ui_lock 画 */
@@ -292,6 +318,25 @@ uint8_t mp_hints_for(mp_screen_t screen, mp_hint_set_t *out)
         break;
     }
     return out->n;
+}
+
+uint8_t mp_hints_for_state(const mp_ui_state_t *st, mp_hint_set_t *out)
+{
+    if (!st || !out) {
+        return 0;
+    }
+    if ((mp_screen_t)st->screen == MP_SCREEN_POMODORO) {
+        memset(out, 0, sizeof *out);
+        if (st->pomo_status == 1) {
+            set_items(out, HINT_POMODORO_RUN, 2);
+        } else if (st->pomo_status == 3) {
+            set_items(out, HINT_POMODORO_DONE, 2);
+        } else {
+            set_items(out, HINT_POMODORO_IDLE, 3);
+        }
+        return out->n;
+    }
+    return mp_hints_for((mp_screen_t)st->screen, out);
 }
 
 /* ------------------------------------------------------------------ *
